@@ -5,6 +5,13 @@
 // - Updates anchors every 15 seconds
 // - Calls back into server pipeline so risk/status/alerts are calculated there
 
+// ── NEW: Dynamic O2 calculation module (o2Calculation.js) ────
+// Replaces static random-walk O2 with a physics-inspired model
+// based on worker count + MQ2 gas level. The original evolveGas()
+// O2 logic is PRESERVED below for comparison; only the outgoing
+// payload value is overridden via calculateOxygenLevel().
+const { calculateOxygenLevel, getO2Status } = require('./o2Calculation');
+
 function jitter(base, spread) {
   return +(base + (Math.random() - 0.5) * spread * 2).toFixed(3);
 }
@@ -159,35 +166,46 @@ function startDummyEngine({
   onHelmet,
   onWristband,
   onAnchor,
-  /** Worker IDs to skip (e.g. MNR-001 fed by real ESP32 HTTP telemetry) */
-  skipWorkerIds = [],
 } = {}) {
   if (typeof onHelmet !== 'function') throw new Error('startDummyEngine: onHelmet callback is required');
   if (typeof onAnchor !== 'function') throw new Error('startDummyEngine: onAnchor callback is required');
 
-  const skip = new Set((skipWorkerIds || []).filter(Boolean));
   const state = createInitialWorkerState();
   const spikeController = makeSpikeController();
 
   function tickWorkers() {
+    // ── NEW: Count active workers for O2 consumption model ───
+    // Object.keys(state).length gives the total worker count
+    // in the dummy-engine pool. In real mode, server.js would
+    // use Object.keys(workers).length from the DB instead.
+    const activeWorkerCount = Object.keys(state).length;
+
     // Update each worker and call the server's ingest pipeline
     WORKERS.forEach(w => {
-      if (skip.has(w.id)) return;
-
       const s = state[w.id];
 
       if (w.zone === 'Zone C') {
         spikeController.maybeInjectEvent(s);
       }
 
+      // ORIGINAL O2 logic (random walk) — kept intact for comparison.
+      // evolveGas() still updates s.o2 internally; it is not used
+      // in the outgoing payload (see below), but remains available
+      // for reference / fallback if the new module is disabled.
       evolveGas(s);
 
       if (w.zone === 'Zone C') {
         spikeController.maybeInjectPanicOnSpike(s);
       }
 
-      const ch4Val = +s.ch4.toFixed(3);
-      const coVal = +s.co.toFixed(1);
+      // ── NEW INTEGRATION POINT ────────────────────────────────
+      // calculateOxygenLevel() produces a dynamic O2 value based
+      // on:  (1) total active workers  →  respiration consumption
+      //      (2) current MQ2/CH4 gas reading  →  gas displacement
+      // This REPLACES the static s.o2 value in the outgoing payload.
+      const dynamicO2 = calculateOxygenLevel(activeWorkerCount, s.ch4);
+      const o2Status  = getO2Status(dynamicO2);
+
       const payload = {
         name: w.name,
         zone: w.zone,
@@ -195,10 +213,12 @@ function startDummyEngine({
         x: +s.x.toFixed(1),
         y: +s.y.toFixed(1),
         depth: w.depth,
-        ch4: ch4Val,
-        co: coVal,
-        flammableGas: +(ch4Val + coVal).toFixed(2),
-        o2: +s.o2.toFixed(2),
+        ch4: +s.ch4.toFixed(3),
+        co: +s.co.toFixed(1),
+        // NEW: dynamic O2 replaces static evolveGas() o2 value
+        o2: dynamicO2,
+        o2_label: o2Status.label,
+        o2_color: o2Status.color,
         temp: +s.temp.toFixed(1),
         heart_rate: s.heart_rate,
         battery: +s.battery.toFixed(1),
@@ -207,13 +227,19 @@ function startDummyEngine({
         motion: s.motion,
         rssi: s.rssi,
         protocol: w.protocol,
+        // Simulated raw MQ2 ADC reading (0-4095 scale).
+        // Formula mirrors ESP32: gas = ch4 / 10000.0 => gas_raw = ch4 * 10000
+        // Clamped to 0-4095 (12-bit ADC). Add jitter to simulate noise.
+        gas_raw: Math.round(clamp(s.ch4 * 10000 + jitter(0, 20), 0, 4095)),
+        // Simulated BMP180 barometric pressure (hPa). Varies slightly by depth.
+        pressure: +(1013.25 - (w.depth * 0.12) + jitter(0, 0.5)).toFixed(1),
         ts: Date.now(),
       };
 
       onHelmet(w.id, payload);
 
       // Wristband is a minimal, independent fallback.
-      if (typeof onWristband === 'function' && !skip.has(w.id)) {
+      if (typeof onWristband === 'function') {
         onWristband(w.id, {
           battery: Math.max(5, Math.min(100, Math.round(s.battery))),
           movement: !!s.motion,
@@ -247,9 +273,6 @@ function startDummyEngine({
   setInterval(tickWorkers, intervalMs);
   setInterval(tickAnchors, anchorsIntervalMs);
 
-  if (skip.size) {
-    console.log(`[DummyEngine] Skipping simulated telemetry for: ${[...skip].join(', ')} (hardware / HTTP)`);
-  }
   console.log(`[DummyEngine] Running: workers every ${intervalMs}ms, anchors every ${anchorsIntervalMs}ms`);
 }
 

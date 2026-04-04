@@ -14,9 +14,6 @@
   <link rel="stylesheet" href="frontend/styles.css" />
   <link rel="stylesheet" href="frontend/new-features.css" />
   <link rel="stylesheet" href="frontend/admin-dashboard.css" />
-  <link rel="stylesheet" href="frontend/auth-pages.css" />
-  <link rel="stylesheet" href="https://unpkg.com/intro.js@7.2.0/minified/introjs.min.css" />
-  <link rel="stylesheet" href="frontend/tour.css" />
   <meta name="theme-color" content="#020508" />
 </head>
 
@@ -39,7 +36,7 @@
       <div class="mine-badge">Mine Not Configured · Level — · OFFLINE</div>
     </div>
     <div class="topbar-center">
-      <div id="topbar-marquee" class="status-marquee" data-intro="Live status strip: miners tracked, alerts, mesh." data-step="5">
+      <div id="topbar-marquee" class="status-marquee">
         <span class="marquee-item safe">● SYSTEM NOMINAL</span>
         <span class="marquee-sep">·</span>
         <span class="marquee-item" id="marquee-workers">12 MINERS TRACKED</span>
@@ -53,8 +50,6 @@
       <div id="ws-dot" title="Backend connection" class="ws-dot"></div>
       <div id="weather-widget" class="weather-chip">⛏ UNDERGROUND OPS</div>
       <div id="topbar-time" class="hud-time">00:00:00</div>
-      <a href="login.html" id="auth-signin-link" class="auth-top-link" title="Sign in">Sign in</a>
-      <button type="button" id="auth-signout-btn" class="auth-top-link auth-top-btn" title="Sign out" hidden>Sign out</button>
       <button id="theme-btn" onclick="toggleTheme()" class="icon-btn" title="Toggle theme">☀</button>
     </div>
   </header>
@@ -94,7 +89,7 @@
       <a class="nav-item" data-page="incidents">
         <span class="nav-icon">📋</span><span class="nav-label">Incidents</span>
       </a>
-      <a class="nav-item" data-page="aiassist" data-intro="AI Assistant uses live mine context to answer safety questions." data-step="6">
+      <a class="nav-item" data-page="aiassist">
         <span class="nav-icon">🤖</span><span class="nav-label">AI Assistant</span>
       </a>
       <div class="nav-section-label">ADVANCED</div>
@@ -142,14 +137,13 @@
     <div class="page-header">
       <h1 class="page-title" id="page-title">Dashboard</h1>
       <div class="page-actions">
-        <button type="button" class="btn-secondary" id="tourBtn" title="Product walkthrough">Take a Tour</button>
         <button class="btn-secondary" onclick="refreshData()">↺ Refresh</button>
         <button class="btn-danger" onclick="openEvacuationModal()">🚨 EVACUATE</button>
       </div>
     </div>
 
     <!-- ═══════════ DASHBOARD ═══════════ -->
-    <section class="page active" id="page-dashboard" data-intro="Live dashboard: KPIs, workers, alerts, and trends in one view." data-step="2">
+    <section class="page active" id="page-dashboard">
 
       <!-- Emergency Banner -->
       <div id="emergency-banner" style="display:none"></div>
@@ -180,10 +174,10 @@
           </div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-icon-wrap">💨</div>
+          <div class="kpi-icon-wrap">🔥</div>
           <div class="kpi-body">
-            <div class="kpi-value" id="kpi-ch4">—</div>
-            <div class="kpi-label">Peak flammable gas</div>
+            <div class="kpi-value" id="kpi-ch4">—<span style="font-size:14px" id="kpi-gas-unit"> ADC</span></div>
+            <div class="kpi-label">Peak Flammable Gas</div>
             <div class="kpi-trend danger" id="kpi-ch4-zone">Zone C</div>
           </div>
         </div>
@@ -211,7 +205,7 @@
       <!-- Main grid -->
       <div class="dash-grid">
         <!-- Worker status table -->
-        <div class="dash-card wide" id="safemine-tour-worker-table" data-intro="Live worker table: vitals, gas, risk, and status." data-step="3">
+        <div class="dash-card wide">
           <div class="card-header">
             <h3>⛏ Live Worker Status</h3>
             <div class="card-actions">
@@ -226,8 +220,9 @@
                   <th>ID</th>
                   <th>Name</th>
                   <th>Zone/Tunnel</th>
-                  <th>🔥 Flammable</th>
-                  <th>🫁 O₂</th>
+                  <th>🔥 Flammable Gas</th>
+                  <th>O₂</th>
+                  <th>Pressure</th>
                   <th>HR</th>
                   <th>Risk</th>
                   <th>Status</th>
@@ -240,7 +235,7 @@
         </div>
 
         <!-- Alert feed -->
-        <div class="dash-card" id="safemine-tour-alerts-panel" data-intro="Safety alerts from helmets, gas rules, and automation." data-step="4">
+        <div class="dash-card">
           <div class="card-header">
             <h3>🚨 Live Alerts</h3>
             <button class="btn-chip" onclick="navigateTo('alerts')">All →</button>
@@ -343,25 +338,27 @@
     <!-- ═══════════ GAS MONITORING ═══════════ -->
     <section class="page" id="page-gas">
       <div class="gas-grid">
-        <div class="gas-card" id="gas-ch4">
+        <!-- Flammable Gas card — raw MQ2 ADC from ESP32 (replaces computed CH4/CO) -->
+        <div class="gas-card" id="gas-flammable">
           <div class="gas-icon">🔥</div>
-          <div class="gas-name">Flammable gas</div>
-          <div class="gas-reading" id="gas-ch4-val">--</div>
-          <div class="gas-unit">ppm (index)</div>
+          <div class="gas-name">Flammable Gas (MQ2 Raw)</div>
+          <div class="gas-reading" id="gas-flammable-val">--</div>
+          <div class="gas-unit">ADC (0-4095)</div>
           <div class="gas-bar-wrap">
-            <div class="gas-bar" id="gas-ch4-bar"></div>
+            <div class="gas-bar" id="gas-flammable-bar"></div>
           </div>
-          <div class="gas-limits">Elevated: &gt;100 · Critical: &gt;200</div>
+          <div class="gas-limits">Warning: 1200 · Critical: 2000 · Explosive: >3000</div>
+          <div id="gas-flammable-source" style="font-size:10px;color:var(--text-muted);margin-top:4px">Source: ESP32 gas_raw</div>
         </div>
         <div class="gas-card" id="gas-o2">
-          <div class="gas-icon">🫁</div>
+          <div class="gas-icon">🔵</div>
           <div class="gas-name">Oxygen (O₂)</div>
           <div class="gas-reading" id="gas-o2-val">--</div>
           <div class="gas-unit">%</div>
           <div class="gas-bar-wrap">
             <div class="gas-bar o2" id="gas-o2-bar"></div>
           </div>
-          <div class="gas-limits">OK: ≥19% · Critical: &lt;17%</div>
+          <div class="gas-limits">Normal: 20.9% · Low: &lt;19.5% · Danger: &lt;18%</div>
         </div>
         <div class="gas-card" id="gas-temp">
           <div class="gas-icon">🌡</div>
@@ -373,17 +370,29 @@
           </div>
           <div class="gas-limits">Warning: 35°C · Critical: 40°C</div>
         </div>
+        <!-- Pressure card — BMP180 sensor from ESP32 -->
+        <div class="gas-card" id="gas-pressure">
+          <div class="gas-icon">🌀</div>
+          <div class="gas-name">Barometric Pressure (BMP180)</div>
+          <div class="gas-reading" id="gas-pressure-val">--</div>
+          <div class="gas-unit">hPa</div>
+          <div class="gas-bar-wrap">
+            <div class="gas-bar" id="gas-pressure-bar" style="background:var(--accent)"></div>
+          </div>
+          <div class="gas-limits">Normal: ~1013 hPa · Low: &lt;900 hPa (cave-in risk)</div>
+          <div id="gas-pressure-drop" style="font-size:10px;color:var(--text-muted);margin-top:4px">Sudden drop &gt;20 hPa → structural alert</div>
+        </div>
       </div>
       <div class="dash-grid" style="margin-top:20px">
         <div class="dash-card wide">
           <div class="card-header">
-            <h3>📊 Gas Levels by Zone</h3>
+            <h3>📊 Flammable Gas (Raw ADC) by Zone</h3>
           </div>
           <div class="chart-wrap"><canvas id="gasZoneChart"></canvas></div>
         </div>
         <div class="dash-card">
           <div class="card-header">
-            <h3>🔥 Per-miner flammable index</h3>
+            <h3>🔥 Per-Miner Flammable Gas (Raw ADC)</h3>
           </div>
           <div class="chart-wrap"><canvas id="ch4MinerChart"></canvas></div>
         </div>
@@ -475,7 +484,7 @@
 
     <!-- ═══════════ AI ASSISTANT ═══════════ -->
     <section class="page" id="page-aiassist">
-      <div class="ai-container" data-intro="Chat with SafeMine AI about live conditions and procedures." data-step="7">
+      <div class="ai-container">
         <div class="ai-header">
           <div class="ai-avatar">🤖</div>
           <div>
@@ -523,7 +532,7 @@
                   <th>Miner</th>
                   <th>Zone</th>
                   <th>Current Risk</th>
-                  <th>Gas trend</th>
+                  <th>CH₄ Trend</th>
                   <th>Fatigue Score</th>
                   <th>AI Prediction</th>
                 </tr>
@@ -1155,16 +1164,16 @@
 
         <!-- Gas Readings -->
         <div class="adm-card">
-          <div class="adm-card-head">🔥 Peak Gas Readings</div>
+          <div class="adm-card-head">💨 Peak Gas Readings</div>
           <div class="adm-card-body">
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
               <div style="text-align:center;padding:8px;background:rgba(255,107,53,0.08);border-radius:6px;border:1px solid rgba(255,107,53,0.2)">
-                <div style="font-size:1.2rem;font-family:monospace;font-weight:700;color:#ff6b35" id="adm-gas-ch4">0 ppm</div>
-                <div style="font-size:0.58rem;color:var(--text-sec)">FLAMMABLE INDEX</div>
+                <div style="font-size:1.2rem;font-family:monospace;font-weight:700;color:#ff6b35" id="adm-gas-ch4">0.00%</div>
+                <div style="font-size:0.58rem;color:var(--text-sec)">CH₄ PEAK</div>
               </div>
               <div style="text-align:center;padding:8px;background:rgba(255,204,0,0.08);border-radius:6px;border:1px solid rgba(255,204,0,0.2)">
-                <div style="font-size:1.1rem;font-family:monospace;font-weight:700;color:var(--warning)" id="adm-gas-co">—</div>
-                <div style="font-size:0.58rem;color:var(--text-sec)">CH₄% / CO ppm</div>
+                <div style="font-size:1.2rem;font-family:monospace;font-weight:700;color:var(--warning)" id="adm-gas-co">0 ppm</div>
+                <div style="font-size:0.58rem;color:var(--text-sec)">CO PEAK</div>
               </div>
               <div style="text-align:center;padding:8px;background:rgba(0,212,255,0.08);border-radius:6px;border:1px solid rgba(0,212,255,0.2)">
                 <div style="font-size:1.2rem;font-family:monospace;font-weight:700;color:var(--accent)" id="adm-gas-o2">21.0%</div>
@@ -1275,8 +1284,8 @@
           <div class="adm-card-head">💨 Ventilation Optimization</div>
           <div class="adm-card-body">
             <table class="vent-table" id="optim-vent-table">
-              <thead><tr><th>Zone</th><th>FG ppm</th><th>CH₄%</th><th>CO</th><th>O₂%</th><th>Fan</th><th>Action</th></tr></thead>
-              <tbody id="optim-vent-body"><tr><td colspan="7" style="color:var(--text-sec);padding:12px">Awaiting data...</td></tr></tbody>
+              <thead><tr><th>Zone</th><th>CH₄%</th><th>CO</th><th>O₂%</th><th>Fan</th><th>Action</th></tr></thead>
+              <tbody id="optim-vent-body"><tr><td colspan="6" style="color:var(--text-sec);padding:12px">Awaiting data...</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -1320,13 +1329,11 @@
   <!-- Scripts -->
   <script src="https://unpkg.com/chart.js@4.4.0/dist/chart.umd.min.js"></script>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="https://unpkg.com/intro.js@7.2.0/minified/intro.min.js"></script>
   <!-- All live data now comes from backend APIs via api.js; mockData.js is not loaded. -->
   <script src="frontend/utils/api.js"></script>
   <script src="frontend/app.js"></script>
   <script src="frontend/admin-dashboard.js"></script>
   <script src="frontend/bot/chatbot.js"></script>
-  <script src="frontend/tour.js"></script>
 </body>
 
 </html>

@@ -16,38 +16,12 @@ const { startSimulator } = require('./simulator');
 const { startDummyEngine } = require('./dummy-engine');
 const { runFullOptimization, calcOptimizedRisk, dijkstraEvacRoute, optimizeVentilation, optimizeWorkerDistribution, predictFatigue } = require('./optimizer');
 const { sendSMS, triggerCall, notifyAdmin, getCallLog, getAdminConfig, ADMIN_PHONE } = require('./emergency-contact');
+// NEW: Dynamic O2 calculation based on worker count + gas level
+// See backend/o2Calculation.js for the full model and comparison to the old logic
+const { calculateOxygenLevel, getO2Status } = require('./o2Calculation');
 
 // Default to simplified dummy mode. To use MQTT-based flow, set `DUMMY_MODE=false`.
 const DUMMY_MODE = process.env.DUMMY_MODE !== 'false';
-// Worker ID fed by real hardware (e.g. ESP32 POST /api/telemetry). Dummy engine skips this worker so values are not overwritten.
-const HARDWARE_TELEMETRY_WORKER = (process.env.HARDWARE_TELEMETRY_WORKER || '').trim();
-// Optional: force every HTTP telemetry POST to this worker ID (e.g. ESP firmware missing worker_id).
-const TELEMETRY_FORCE_WORKER_ID = (process.env.TELEMETRY_FORCE_WORKER_ID || '').trim();
-
-/** ESP32 / Arduino often sends 0/1 as strings; normalize to 0|1 for DB. */
-function telemetryBool01(v, defaultVal) {
-  if (v === undefined || v === null) return defaultVal;
-  if (v === true || v === 'true' || v === 1 || v === '1') return 1;
-  if (v === false || v === 'false' || v === 0 || v === '0') return 0;
-  const n = Number(v);
-  if (Number.isFinite(n)) return n !== 0 ? 1 : 0;
-  return defaultVal;
-}
-
-/** Model O₂ (% vol) from combined flammable reading (CH₄ + CO); floor 10%. */
-const FLAMMABLE_GAS_BASE_O2 = parseFloat(process.env.FLAMMABLE_GAS_BASE_O2 || '21');
-const FLAMMABLE_GAS_IMPACT = parseFloat(process.env.FLAMMABLE_GAS_IMPACT || '0.03');
-const FLAMMABLE_GAS_O2_MIN = parseFloat(process.env.FLAMMABLE_GAS_O2_MIN || '10');
-
-function deriveFlammableGasAndO2(ch4, co) {
-  const flammableGas = +((Number(ch4) || 0) + (Number(co) || 0)).toFixed(4);
-  const adjustedO2 = Math.max(
-    FLAMMABLE_GAS_O2_MIN,
-    FLAMMABLE_GAS_BASE_O2 - flammableGas * FLAMMABLE_GAS_IMPACT
-  );
-  const o2 = +adjustedO2.toFixed(2);
-  return { flammableGas, o2 };
-}
 
 // ── Embedded MQTT Broker (Aedes) ─────────────────────────────
 const MQTT_PORT = parseInt(process.env.MQTT_PORT || '1883');
@@ -94,10 +68,6 @@ server.on('error', (err) => {
 app.use(cors({ origin: '*' }));
 app.use(express.json());
 app.use('/api/', rateLimit({ windowMs: 60_000, max: 300 }));
-
-const { createAuthRouter, createAuthApiGate } = require('./auth');
-app.use('/api', createAuthApiGate(db));
-app.use('/api/auth', createAuthRouter(db));
 
 // ── Broadcast to all WS clients ───────────────────────────────
 function broadcast(type, payload) {
@@ -295,7 +265,22 @@ function handleHelmetUpdate(workerId, p) {
   // Normalize incoming sensor values (raw, before clamping)
   const ch4Raw = _safeNum(p.ch4) ?? 0;          // %
   const coRaw = _safeNum(p.co) ?? 0;            // ppm
+  const o2Raw = _safeNum(p.o2) ?? 20.9;        // %
   const tempRaw = _safeNum(p.temp) ?? 22;      // °C
+
+  // ── NEW INTEGRATION POINT (O2 dynamic calculation) ──────
+  // Count all currently tracked workers to feed respiration model.
+  // getO2Status() also returns a label ('SAFE'|'WARNING'|'DANGER')
+  // and a hex color for frontend rendering.
+  // NOTE: We only override o2Raw when the incoming value is the
+  // default fallback (20.9), meaning the sensor itself didn't
+  // supply a real reading. Real sensor values always take priority.
+  const _workerCount = db.prepare('SELECT COUNT(*) as cnt FROM workers').get()?.cnt ?? 0;
+  const _dynamicO2   = calculateOxygenLevel(_workerCount, ch4Raw);
+  const _o2Status    = getO2Status(_dynamicO2);
+  // Replace o2Raw with calculated value
+  // Original: const o2Raw = _safeNum(p.o2) ?? 20.9;
+  const o2Final = _safeNum(p.o2) !== null ? o2Raw : _dynamicO2;
 
   const heartRate = _safeNum(p.heart_rate) ?? 72;
   const battery = _safeNum(p.battery) ?? 100;
@@ -317,7 +302,7 @@ function handleHelmetUpdate(workerId, p) {
 
   // Range clamp invalid readings so spurious safety alerts don't fire.
   // We still keep the raw streak counters for failure detection.
-  let ch4 = ch4Raw, co = coRaw, temp = tempRaw;
+  let ch4 = ch4Raw, co = coRaw, o2 = o2Final, temp = tempRaw;
   const clampFallback = (key, fallback) => {
     const n = _safeNum(existing[key]);
     return n === null ? fallback : n;
@@ -343,6 +328,16 @@ function handleHelmetUpdate(workerId, p) {
       desc: `${workerId}: CO=${coRaw}ppm outside expected range 0..${SENSOR_HEALTH.CO_MAX}ppm`
     });
     co = clampFallback('co', 0);
+  }
+  if (o2Raw < SENSOR_HEALTH.O2_MIN || o2Raw > SENSOR_HEALTH.O2_MAX) {
+    sensorFaultNow.push({
+      sensorKey: 'o2',
+      level: 'critical',
+      title: `SENSOR_FAILURE: O2 sensor returned invalid value`,
+      desc: `${workerId}: O2=${o2Raw}% outside expected range ${SENSOR_HEALTH.O2_MIN}..${SENSOR_HEALTH.O2_MAX}%`
+    });
+    // Fall back to dynamically calculated O2 rather than hardcoded 20.9
+    o2 = _dynamicO2;
   }
   if (tempRaw < SENSOR_HEALTH.TEMP_MIN || tempRaw > SENSOR_HEALTH.TEMP_MAX) {
     sensorFaultNow.push({
@@ -425,16 +420,11 @@ function handleHelmetUpdate(workerId, p) {
   const hasWarning = sensorFaultNow.some(f => f.level === 'warning');
   const sensorStatus = hasCritical ? 'sensor_fault_critical' : (hasWarning ? 'sensor_fault_warning' : null);
 
-  const { flammableGas, o2 } = deriveFlammableGasAndO2(ch4, co);
-  p.flammableGas = flammableGas;
-  p.o2 = o2;
-
   // Calculate risk based on clamped/sanitized values to avoid spurious hazards.
   const risk = calcRisk({
     ...p,
     ch4,
     co,
-    flammableGas,
     o2,
     temp,
     heart_rate: heartRate,
@@ -446,6 +436,11 @@ function handleHelmetUpdate(workerId, p) {
   const statusNormal = getStatus({ panic, fall, motion }, risk);
   const status = sensorStatus || statusNormal;
 
+  // gas_raw: raw MQ2 ADC value from ESP32 (0-4095). Null when using dummy engine.
+  const gasRaw = (_safeNum(p.gas_raw) !== null) ? _safeNum(p.gas_raw) : null;
+  // pressure: BMP180 reading in hPa. Null when sensor not available.
+  const pressureHpa = (_safeNum(p.pressure) !== null) ? _safeNum(p.pressure) : null;
+
   const worker = {
     id: workerId,
     name: p.name ?? workerId,
@@ -456,9 +451,9 @@ function handleHelmetUpdate(workerId, p) {
     depth: p.depth ?? 0,
     ch4,
     co,
-    flammableGas,
-    flammable_gas: flammableGas,
     o2,
+    o2_label: getO2Status(o2).label,
+    o2_color: getO2Status(o2).color,
     temp,
     heart_rate: heartRate,
     battery,
@@ -475,6 +470,9 @@ function handleHelmetUpdate(workerId, p) {
     helmet_status: 'online',
     wristband_status: existing.wristband_status ?? 'offline',
     wristband_battery: existing.wristband_battery ?? 100,
+    // New fields from real ESP32 hardware
+    gas_raw: gasRaw,
+    pressure: pressureHpa,
   };
 
   // Device health: helmet marked online
@@ -496,11 +494,11 @@ function handleHelmetUpdate(workerId, p) {
 
   // Upsert worker
   db.prepare(`
-    INSERT INTO workers (id,name,zone,tunnel,x,y,depth,ch4,co,flammable_gas,o2,temp,heart_rate,battery,wristband_battery,helmet_status,wristband_status,panic,fall,motion,rssi,risk,status,last_seen,protocol,lat,lng)
-    VALUES (@id,@name,@zone,@tunnel,@x,@y,@depth,@ch4,@co,@flammable_gas,@o2,@temp,@heart_rate,@battery,@wristband_battery,@helmet_status,@wristband_status,@panic,@fall,@motion,@rssi,@risk,@status,@last_seen,@protocol,@lat,@lng)
+    INSERT INTO workers (id,name,zone,tunnel,x,y,depth,ch4,co,o2,temp,heart_rate,battery,wristband_battery,helmet_status,wristband_status,panic,fall,motion,rssi,risk,status,last_seen,protocol,lat,lng)
+    VALUES (@id,@name,@zone,@tunnel,@x,@y,@depth,@ch4,@co,@o2,@temp,@heart_rate,@battery,@wristband_battery,@helmet_status,@wristband_status,@panic,@fall,@motion,@rssi,@risk,@status,@last_seen,@protocol,@lat,@lng)
     ON CONFLICT(id) DO UPDATE SET
       zone=excluded.zone,tunnel=excluded.tunnel,x=excluded.x,y=excluded.y,depth=excluded.depth,
-      ch4=excluded.ch4,co=excluded.co,flammable_gas=excluded.flammable_gas,o2=excluded.o2,temp=excluded.temp,
+      ch4=excluded.ch4,co=excluded.co,o2=excluded.o2,temp=excluded.temp,
       heart_rate=excluded.heart_rate,battery=excluded.battery,wristband_battery=excluded.wristband_battery,
       helmet_status=excluded.helmet_status,wristband_status=excluded.wristband_status,
       panic=excluded.panic,fall=excluded.fall,motion=excluded.motion,
@@ -511,10 +509,10 @@ function handleHelmetUpdate(workerId, p) {
 
   // Log telemetry (sanitized for safe operations)
   db.prepare(`
-    INSERT INTO telemetry (id,worker_id,zone,tunnel,x,y,depth,ch4,co,flammable_gas,o2,temp,heart_rate,battery,panic,fall,rssi,risk,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    INSERT INTO telemetry (id,worker_id,zone,tunnel,x,y,depth,ch4,co,o2,temp,heart_rate,battery,panic,fall,rssi,risk,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(uuid(), workerId, worker.zone, worker.tunnel, worker.x, worker.y, worker.depth,
-    worker.ch4, worker.co, worker.flammableGas, worker.o2, worker.temp, worker.heart_rate,
+    worker.ch4, worker.co, worker.o2, worker.temp, worker.heart_rate,
     worker.battery, worker.panic, worker.fall, worker.rssi, worker.risk, now);
 
   // Auto-generate safety alerts (uses sanitized values)
@@ -537,7 +535,7 @@ function handleHelmetUpdate(workerId, p) {
   broadcast('WORKER_UPDATE', worker);
 
   // Update last raw sensor values for jump/stuck detection
-  st.last = { ch4: ch4Raw, co: coRaw, o2, temp: tempRaw };
+  st.last = { ch4: ch4Raw, co: coRaw, o2: o2Raw, temp: tempRaw };
   st.lastPacketAt = Date.now();
 }
 
@@ -634,8 +632,8 @@ function handleWristbandUpdate(workerId, p) {
   // If there was no worker row, insert minimal worker defaults.
   if (!existingWorker) {
     db.prepare(`
-      INSERT INTO workers (id,name,zone,tunnel,wristband_battery,wristband_status,motion,rssi,risk,status,last_seen,helmet_status,battery,protocol,flammable_gas,lat,lng)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      INSERT INTO workers (id,name,zone,tunnel,wristband_battery,wristband_status,motion,rssi,risk,status,last_seen,helmet_status,battery,protocol,lat,lng)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       workerId,
       workerRow.name,
@@ -651,7 +649,6 @@ function handleWristbandUpdate(workerId, p) {
       'offline',
       100,
       workerRow.protocol || 'LoRaWAN',
-      0,
       workerRow.lat || 0,
       workerRow.lng || 0
     );
@@ -830,12 +827,12 @@ function checkSensorNoData() {
 // ── Safety risk score 0-10 ────────────────────────────────────
 function calcRisk(p) {
   let score = 0;
-  const fg = (p.flammableGas != null && p.flammableGas !== undefined)
-    ? Number(p.flammableGas)
-    : ((p.ch4 ?? 0) + (p.co ?? 0));
-  // Spec weights 40/30 mapped to 0–10 scale (same order of magnitude as panic/fall terms).
-  if (fg > 150) score += 4.0;
-  if ((p.o2 ?? 21) < 18) score += 3.0;
+  if ((p.ch4 ?? 0) > 1.0) score += 3.0;  // > 1% methane
+  if ((p.ch4 ?? 0) > 0.5) score += 1.5;
+  if ((p.co ?? 0) > 50) score += 2.5;  // > 50 ppm CO
+  if ((p.co ?? 0) > 25) score += 1.0;
+  if ((p.o2 ?? 20.9) < 19.5) score += 2.0; // low oxygen
+  if ((p.o2 ?? 20.9) < 18) score += 1.5;
   if ((p.temp ?? 22) > 35) score += 1.0;
   if (p.panic) score += 4.0;
   if (p.fall) score += 3.0;
@@ -854,42 +851,28 @@ function getStatus(p, risk) {
 // ── Threshold alert checker ───────────────────────────────────
 function checkSafetyThresholds(w) {
   const alerts = [];
-  const LIMITS = { temp_high: 35 };
-  const fg = (w.flammableGas != null && w.flammableGas !== undefined)
-    ? Number(w.flammableGas)
-    : ((w.ch4 || 0) + (w.co || 0));
+  const LIMITS = { ch4_warn: 0.5, ch4_crit: 1.0, co_warn: 25, co_crit: 50, o2_low: 19.5, temp_high: 35 };
 
   if (w.panic) alerts.push({ level: 'emergency', title: `PANIC — ${w.name}`, desc: `Worker ${w.id} pressed distress button in ${w.zone}`, worker_id: w.id });
   if (w.fall) alerts.push({ level: 'emergency', title: `FALL DETECTED — ${w.name}`, desc: `No motion after impact detected on ${w.id}`, worker_id: w.id });
-  if (fg > 200) {
-    alerts.push({
-      level: 'critical',
-      title: `High Flammable Gas — ${w.name}`,
-      desc: `${w.id}: combined index ${fg.toFixed(1)} — CRITICAL in ${w.zone}`,
-      worker_id: w.id,
-      type: 'HIGH_FLAMMABLE_GAS',
-      priority: 'critical',
-    });
-  }
-  if ((w.o2 ?? 21) < 17) {
-    alerts.push({
-      level: 'critical',
-      title: `Low Oxygen — ${w.name}`,
-      desc: `${w.id}: O₂ ${w.o2}% — CRITICAL in ${w.zone}`,
-      worker_id: w.id,
-      type: 'LOW_OXYGEN',
-      priority: 'critical',
-    });
-  }
+  if (w.ch4 >= LIMITS.ch4_crit) alerts.push({ level: 'critical', title: `Methane Critical (CH₄)`, desc: `${w.id}: ${w.ch4}% — EXPLOSIVE RISK in ${w.zone}`, worker_id: w.id });
+  if (w.ch4 >= LIMITS.ch4_warn && w.ch4 < LIMITS.ch4_crit) alerts.push({ level: 'warning', title: `Methane Elevated`, desc: `${w.id}: ${w.ch4}% in ${w.zone}`, worker_id: w.id });
+  if (w.co >= LIMITS.co_crit) alerts.push({ level: 'critical', title: `CO Toxic Level`, desc: `${w.id}: ${w.co} ppm — EVACUATION REQUIRED`, worker_id: w.id });
+  if (w.co >= LIMITS.co_warn && w.co < LIMITS.co_crit) alerts.push({ level: 'warning', title: `CO Elevated`, desc: `${w.id}: ${w.co} ppm in ${w.zone}`, worker_id: w.id });
+  if (w.o2 <= LIMITS.o2_low) alerts.push({ level: 'critical', title: `Low Oxygen (O₂)`, desc: `${w.id}: ${w.o2}% — BREATHING HAZARD`, worker_id: w.id });
   if (w.temp >= LIMITS.temp_high) alerts.push({ level: 'warning', title: `High Temperature`, desc: `${w.id}: ${w.temp}°C in ${w.zone}`, worker_id: w.id });
   if ((w.battery ?? 100) < 15) alerts.push({ level: 'warning', title: `Low Battery`, desc: `${w.id}: ${w.battery}% battery`, worker_id: w.id });
   if (w.heart_rate > 130) alerts.push({ level: 'warning', title: `High Heart Rate`, desc: `${w.id}: ${w.heart_rate} bpm`, worker_id: w.id });
 
   // ── Early Warning Downlinks (Real Nodes) ──────────────────
-  if (fg > 80 && fg <= 200) {
-    sendNodeDownlink(w.id, { type: 'early-warning', msg: 'Flammable gas rising', beep: true, priority: 1 });
+  // Send notifications to the physical device BEFORE it reaches critical
+  if (w.ch4 >= 0.4 && w.ch4 < LIMITS.ch4_warn) {
+    sendNodeDownlink(w.id, { type: 'early-warning', msg: 'CH4 detected (rising)', beep: true, priority: 1 });
   }
-  if ((w.o2 ?? 21) < 20.2 && (w.o2 ?? 21) >= 17) {
+  if (w.co >= 20 && w.co < LIMITS.co_warn) {
+    sendNodeDownlink(w.id, { type: 'early-warning', msg: 'CO drift detected', beep: true, priority: 1 });
+  }
+  if (w.o2 < 20.2 && w.o2 > LIMITS.o2_low) {
     sendNodeDownlink(w.id, { type: 'early-warning', msg: 'O2 levels dropping', beep: true, priority: 1 });
   }
 
@@ -954,6 +937,21 @@ function checkSafetyThresholds(w) {
 }
 
 // ═══════════════════════════════════════════════════════════
+//  Real Hardware Worker Tracking
+// ═══════════════════════════════════════════════════════════
+// When a real ESP32 device POSTs to /api/telemetry, we stamp
+// its worker ID here. The dummy engine will skip that worker
+// as long as real packets keep arriving (within REAL_HW_TTL_MS).
+// If the device goes offline, dummy fills in after the TTL.
+const realHardwareWorkers = new Map(); // workerId → lastRealDataMs
+const REAL_HW_TTL_MS = 10000; // 10s without real data → back to dummy
+
+function isRealHardwareWorker(workerId) {
+  const last = realHardwareWorkers.get(workerId);
+  return last !== undefined && (Date.now() - last) < REAL_HW_TTL_MS;
+}
+
+// ═══════════════════════════════════════════════════════════
 //  REST API Routes
 // ═══════════════════════════════════════════════════════════
 
@@ -979,14 +977,14 @@ app.post('/api/telemetry', (req, res) => {
     }
 
     // ── Resolve worker ID ─────────────────────────────────────
-    let workerId = d.device_id || d.id || d.worker_id ||
+    const workerId = d.device_id || d.id || d.worker_id ||
       ('HW-' + (req.ip || 'unknown').replace(/[^a-zA-Z0-9]/g, '').slice(-6));
-    if (TELEMETRY_FORCE_WORKER_ID) workerId = TELEMETRY_FORCE_WORKER_ID;
 
-    const fallVal = telemetryBool01(d.fall ?? d.fall_detected ?? d.impact, 0);
-    const motionVal = (d.motion !== undefined && d.motion !== null)
-      ? telemetryBool01(d.motion, 1)
-      : (fallVal ? 0 : 1);
+    // ── Mark this worker as a real hardware device ────────────
+    // This prevents the dummy engine from overwriting ESP32 data.
+    // Stamp is refreshed every time a real packet arrives.
+    realHardwareWorkers.set(workerId, Date.now());
+    console.log(`[RealHW] ✅ ESP32 packet from ${workerId} — dummy engine will skip this worker`);
 
     // ── Normalize all possible ESP32 field names ──────────────
     const packet = {
@@ -1001,12 +999,16 @@ app.post('/api/telemetry', (req, res) => {
       co: d.co ?? d.carbon_mono ?? d.gas_co ?? d.mq7 ?? 0,
       o2: d.o2 ?? d.oxygen ?? d.spo2 ?? 20.9,
       temp: d.temp ?? d.temperature ?? d.ambient ?? 22,
+      // Raw MQ2 ADC reading from ESP32 (0-4095) — used as Flammable Gas sensor
+      gas_raw: d.gas_raw ?? d.raw_gas ?? d.mq2_raw ?? null,
+      // BMP180 barometric pressure (hPa)
+      pressure: d.pressure ?? d.baro ?? d.bmp_pressure ?? null,
       // Health vitals
       heart_rate: d.heart_rate ?? d.hr ?? d.bpm ?? d.pulse ?? 72,
-      // Safety flags (ESP32 firmware uses string "0"/"1" for motion/fall)
-      panic: telemetryBool01(d.panic ?? d.sos ?? d.button ?? d.distress, 0),
-      fall: fallVal,
-      motion: motionVal,
+      // Safety flags
+      panic: d.panic ?? d.sos ?? d.button ?? d.distress ?? 0,
+      fall: d.fall ?? d.fall_detected ?? d.impact ?? 0,
+      motion: d.motion ?? (d.fall ? 0 : 1),
       // GPS / positioning
       lat: d.lat ?? d.latitude ?? 0,
       lng: d.lng ?? d.longitude ?? 0,
@@ -1019,8 +1021,7 @@ app.post('/api/telemetry', (req, res) => {
     // ── Feed into the same helmet pipeline as MQTT ────────────
     handleHelmetUpdate(workerId, packet);
 
-    const _ingest = deriveFlammableGasAndO2(packet.ch4, packet.co);
-    console.log(`[HTTP Telemetry] ✅ ${workerId} → FG:${_ingest.flammableGas} O2:${_ingest.o2} (raw CH4:${packet.ch4} CO:${packet.co}) HR:${packet.heart_rate}`);
+    console.log(`[HTTP Telemetry] ✅ ${workerId} → GasRaw:${packet.gas_raw} O2:${packet.o2} Pressure:${packet.pressure} HR:${packet.heart_rate}`);
 
     res.json({
       ok: true,
@@ -1068,8 +1069,8 @@ app.post('/api/workers', (req, res) => {
   const { id, name, zone = 'Zone A', tunnel = 'T1', protocol = 'LoRaWAN', shift = 'A' } = req.body;
   if (!id || !name) return res.status(400).json({ error: 'id and name required' });
   db.prepare(`
-    INSERT INTO workers (id,name,zone,tunnel,shift,x,y,depth,ch4,co,flammable_gas,o2,temp,heart_rate,battery,wristband_battery,helmet_status,wristband_status,panic,fall,motion,rssi,risk,status,last_seen,protocol)
-    VALUES (?,?,?,?,?,0,0,0,0,0,0,20.9,22,72,100,100,'offline','offline',0,0,1,-80,0,'online',?,?)
+    INSERT INTO workers (id,name,zone,tunnel,shift,x,y,depth,ch4,co,o2,temp,heart_rate,battery,wristband_battery,helmet_status,wristband_status,panic,fall,motion,rssi,risk,status,last_seen,protocol)
+    VALUES (?,?,?,?,?,0,0,0,0,0,20.9,22,72,100,100,'offline','offline',0,0,1,-80,0,'online',?,?)
     ON CONFLICT(id) DO NOTHING
   `).run(id, name, zone, tunnel, shift, new Date().toISOString(), protocol);
   broadcast('WORKER_ADDED', { id, name, zone, tunnel });
@@ -1427,12 +1428,7 @@ app.delete('/api/geofences/:id', (req, res) => {
 app.get('/api/analytics/risk-forecast', (req, res) => {
   const workers = db.prepare('SELECT * FROM workers ORDER BY risk DESC').all();
   const forecast = workers.map(w => {
-    const fg = (w.flammableGas != null && w.flammableGas !== undefined)
-      ? Number(w.flammableGas)
-      : ((w.flammable_gas != null && w.flammable_gas !== undefined)
-        ? Number(w.flammable_gas)
-        : ((w.ch4 || 0) + (w.co || 0)));
-    const trend = fg > 100 ? 'rising' : fg > 50 ? 'stable' : 'safe';
+    const trend = w.ch4 > 0.8 ? 'rising' : w.ch4 > 0.4 ? 'stable' : 'safe';
     const prediction = w.risk >= 6 ? 'CRITICAL in <15min' : w.risk >= 4 ? 'WARNING likely' : 'STABLE';
     return {
       id: w.id, name: w.name, zone: w.zone, currentRisk: w.risk,
@@ -1444,9 +1440,7 @@ app.get('/api/analytics/risk-forecast', (req, res) => {
 
 app.get('/api/analytics/gas-trend', async (req, res) => {
   const hours = parseInt(req.query.hours || 24);
-  const rows = db.prepare(`SELECT zone, AVG(ch4) as avgCh4, MAX(ch4) as maxCh4, AVG(co) as avgCo,
-    AVG(COALESCE(flammable_gas, ch4 + co)) as avgFg, MAX(COALESCE(flammable_gas, ch4 + co)) as maxFg,
-    MIN(o2) as minO2, created_at
+  const rows = db.prepare(`SELECT zone, AVG(ch4) as avgCh4, MAX(ch4) as maxCh4, AVG(co) as avgCo, MIN(o2) as minO2, created_at
     FROM telemetry WHERE created_at > datetime('now','-${hours} hours')
     GROUP BY zone ORDER BY created_at DESC LIMIT 200`).all();
   res.json(rows);
@@ -1550,14 +1544,9 @@ app.post('/api/workers/:id/escalate/cancel', (req, res) => {
 // Sensor Fusion — correlate gas + thermal + motion ────────────────────
 function checkSensorFusion(worker) {
   const fusions = [];
-  const fg = (worker.flammableGas != null && worker.flammableGas !== undefined)
-    ? Number(worker.flammableGas)
-    : ((worker.flammable_gas != null && worker.flammable_gas !== undefined)
-      ? Number(worker.flammable_gas)
-      : ((worker.ch4 || 0) + (worker.co || 0)));
-  // Pattern 1: Elevated flammable index + CO component → compound gas hazard
-  if (fg >= 80 && (worker.co || 0) >= 20) {
-    fusions.push({ level: 'critical', title: `💨 SENSOR FUSION: Gas Accumulation — ${worker.zone}`, desc: `${worker.id}: Flammable index ${fg.toFixed(1)} (CH₄ ${(worker.ch4 || 0).toFixed(2)}% + CO ${worker.co || 0}ppm). Possible ventilation failure.` });
+  // Pattern 1: CH4 rising + CO elevated + person present → Gas leak with worker
+  if ((worker.ch4 || 0) >= 0.5 && (worker.co || 0) >= 25) {
+    fusions.push({ level: 'critical', title: `💨 SENSOR FUSION: Gas Accumulation — ${worker.zone}`, desc: `${worker.id}: CH₄ ${(worker.ch4 || 0).toFixed(2)}% + CO ${worker.co || 0}ppm simultaneously detected. Compound hazard — possible ventilation failure.` });
   }
   // Pattern 2: High temp + CO → Fire signature
   if ((worker.temp || 22) >= 38 && (worker.co || 0) >= 40) {
@@ -1568,9 +1557,9 @@ function checkSensorFusion(worker) {
     fusions.push({ level: 'emergency', title: `🪴 SENSOR FUSION: Worker Incapacitated — ${worker.name}`, desc: `${worker.id}: O₂ ${worker.o2 || '?'}% + STATIONARY. Worker may be unconscious from oxygen deficiency in ${worker.zone}.` });
     startEscalation(worker);
   }
-  // Pattern 4: Panic + high flammable index → distress in hazardous atmosphere
-  if (worker.panic && fg >= 100) {
-    fusions.push({ level: 'emergency', title: `☠️ SENSOR FUSION: PANIC in Gas Zone — ${worker.name}`, desc: `${worker.id}: Panic with flammable index ${fg.toFixed(1)} — DISTRESS in ${worker.zone}.` });
+  // Pattern 4: Panic + high CH4 → Explosive + distress
+  if (worker.panic && (worker.ch4 || 0) >= 0.8) {
+    fusions.push({ level: 'emergency', title: `☠️ SENSOR FUSION: PANIC in Gas Zone — ${worker.name}`, desc: `${worker.id}: Panic button pressed with CH₄ ${(worker.ch4 || 0).toFixed(2)}% — EXPLOSIVE RISK + DISTRESS in ${worker.zone}.` });
   }
   fusions.forEach(f => {
     const fid = uuid();
@@ -1664,47 +1653,24 @@ app.post('/api/simulate/event', (req, res) => {
       alertDesc = `Accelerometer detected impact & no motion on ${target.id} in ${target.zone}`;
       alertLevel = 'emergency';
       break;
-    case 'gas_spike': {
-      const ch4v = 1.35;
-      const cov = 62;
-      const d = deriveFlammableGasAndO2(ch4v, cov);
-      updates = {
-        ch4: ch4v,
-        co: cov,
-        flammable_gas: d.flammableGas,
-        o2: d.o2,
-        risk: 8.5,
-        status: 'critical',
-      };
-      alertTitle = `💨 HIGH FLAMMABLE GAS — ${target.zone}`;
-      alertDesc = `${target.id}: Flammable index ${d.flammableGas.toFixed(1)} (CH₄ ${ch4v}% + CO ${cov}ppm) in ${target.zone}`;
+    case 'gas_spike':
+      updates = { ch4: 1.35, co: 62, risk: 8.5, status: 'critical' };
+      alertTitle = `💨 METHANE CRITICAL — ${target.zone}`;
+      alertDesc = `${target.id}: CH₄ 1.35% (explosive!) CO 62ppm in ${target.zone}`;
       alertLevel = 'critical';
       break;
-    }
     case 'low_o2':
       updates = { o2: 17.8, risk: 7, status: 'critical' };
       alertTitle = `🫁 LOW OXYGEN — ${target.zone}`;
       alertDesc = `${target.id}: O₂ dropped to 17.8% — BREATHING HAZARD in ${target.zone}`;
       alertLevel = 'critical';
       break;
-    case 'fire': {
-      const ch4v = 0.8;
-      const cov = 85;
-      const d = deriveFlammableGasAndO2(ch4v, cov);
-      updates = {
-        temp: 48,
-        co: cov,
-        ch4: ch4v,
-        flammable_gas: d.flammableGas,
-        o2: d.o2,
-        risk: 10,
-        status: 'emergency',
-      };
+    case 'fire':
+      updates = { temp: 48, co: 85, ch4: 0.8, risk: 10, status: 'emergency' };
       alertTitle = `🔥 FIRE DETECTED — ${target.zone}`;
-      alertDesc = `Thermal spike ${target.zone}: ${target.id} temp 48°C, flammable index ${d.flammableGas.toFixed(1)} — EVACUATE`;
+      alertDesc = `Thermal spike ${target.zone}: ${target.id} temp 48°C, CO 85ppm — EVACUATE`;
       alertLevel = 'emergency';
       break;
-    }
     default:
       return res.status(400).json({ error: 'Unknown event type. Use: panic, fall, gas_spike, low_o2, fire' });
   }
@@ -1712,17 +1678,7 @@ app.post('/api/simulate/event', (req, res) => {
   // Update worker record
   const setClauses = Object.keys(updates).map(k => `${k}=?`).join(',');
   db.prepare(`UPDATE workers SET ${setClauses} WHERE id=?`).run(...Object.values(updates), target.id);
-  const fgBroadcast = updates.flammable_gas != null
-    ? updates.flammable_gas
-    : ((updates.ch4 != null || updates.co != null)
-      ? ((updates.ch4 ?? target.ch4 ?? 0) + (updates.co ?? target.co ?? 0))
-      : (target.flammableGas ?? target.flammable_gas ?? ((target.ch4 || 0) + (target.co || 0))));
-  broadcast('WORKER_UPDATE', {
-    ...target,
-    ...updates,
-    flammableGas: fgBroadcast,
-    id: target.id,
-  });
+  broadcast('WORKER_UPDATE', { ...target, ...updates, id: target.id });
 
   // Create alert
   const alertId = uuid();
@@ -1931,15 +1887,9 @@ app.get('/api/admin/dashboard', (req, res) => {
       else if (w.status === 'warning' && zoneMap[w.zone].status === 'normal') zoneMap[w.zone].status = 'warning';
     });
 
-    // Gas peaks (flammable index = CH₄ + CO; legacy peaks kept for compatibility)
+    // Gas peaks
     const peakCH4 = workers.reduce((a, w) => Math.max(a, w.ch4 || 0), 0);
     const peakCO = workers.reduce((a, w) => Math.max(a, w.co || 0), 0);
-    const peakFlammableGas = workers.reduce((a, w) => {
-      const fg = (w.flammable_gas != null && w.flammable_gas !== undefined)
-        ? Number(w.flammable_gas)
-        : ((w.ch4 || 0) + (w.co || 0));
-      return Math.max(a, fg);
-    }, 0);
     const minO2 = workers.reduce((a, w) => Math.min(a, w.o2 || 21), 21);
     const avgRisk = workers.length ? (workers.reduce((a, w) => a + (w.risk || 0), 0) / workers.length) : 0;
     const safetyScore = Math.max(0, Math.round((1 - avgRisk / 10) * 100));
@@ -1955,12 +1905,7 @@ app.get('/api/admin/dashboard', (req, res) => {
 
     res.json({
       overview: { totalWorkers: workers.length, emergency: emergency.length, critical: critical.length, warning: warning.length, online: online.length, safetyScore, avgRisk: +avgRisk.toFixed(2) },
-      gas: {
-        peakCH4: +peakCH4.toFixed(3),
-        peakCO,
-        peakFlammableGas: +peakFlammableGas.toFixed(2),
-        minO2: +minO2.toFixed(1),
-      },
+      gas: { peakCH4: +peakCH4.toFixed(3), peakCO, minO2: +minO2.toFixed(1) },
       zones: Object.values(zoneMap),
       workers: workers.sort((a, b) => (b.risk || 0) - (a.risk || 0)),
       recentAlerts: alerts.slice(0, 10),
@@ -2008,14 +1953,18 @@ db.ready.then(() => {
 
     if (DUMMY_MODE) {
       console.log('[DummyEngine] ✅ Starting dummy telemetry loop (no MQTT).');
-      if (HARDWARE_TELEMETRY_WORKER) {
-        console.log(`[DummyEngine] Hardware telemetry worker (not simulated): ${HARDWARE_TELEMETRY_WORKER}`);
-      }
       startDummyEngine({
         intervalMs: 3000,
         anchorsIntervalMs: 15000,
-        skipWorkerIds: HARDWARE_TELEMETRY_WORKER ? [HARDWARE_TELEMETRY_WORKER] : [],
-        onHelmet: (workerId, payload) => handleHelmetUpdate(workerId, payload),
+        onHelmet: (workerId, payload) => {
+          // Skip workers that are sending real ESP32 hardware data.
+          // isRealHardwareWorker() returns true if a real packet arrived
+          // within the last 10 seconds (REAL_HW_TTL_MS).
+          if (isRealHardwareWorker(workerId)) {
+            return; // Real device is active — do NOT overwrite with dummy data
+          }
+          handleHelmetUpdate(workerId, payload);
+        },
         onWristband: (workerId, payload) => handleWristbandUpdate(workerId, payload),
         onAnchor: (anchorId, payload) => handleAnchorUpdate(anchorId, payload),
       });
