@@ -92,19 +92,20 @@ const MINE_LNG = -0.2000;  // ← change to your mine's real longitude
 
 // Each worker gets a slightly offset GPS position so they appear on Surface Map
 // (Real systems receive this from helmet GPS; here we spread them around the mine site)
-const workers = [
-  ['MNR-001', 'James Okafor', 'Zone A', 'T1', 120, 80, 45, 0.10, 8, 20.6, 24, 76, 88, 0, 0, 1, -72, 1.2, 'online', now, 'LoRaWAN', MINE_LAT + 0.0005, MINE_LNG + 0.0003],
-  ['MNR-002', 'Sarah Mensah', 'Zone B', 'T2', 240, 160, 62, 0.60, 28, 20.1, 31, 94, 72, 0, 0, 1, -79, 4.8, 'warning', now, 'UWB', MINE_LAT - 0.0002, MINE_LNG + 0.0008],
-  ['MNR-003', 'Kwame Asante', 'Zone C', 'T3', 380, 220, 78, 1.20, 55, 19.4, 36, 112, 61, 0, 0, 1, -85, 7.9, 'critical', now, 'LoRaWAN', MINE_LAT + 0.0010, MINE_LNG - 0.0005],
-  ['MNR-004', 'Amara Diallo', 'Zone A', 'T1', 95, 55, 38, 0.00, 3, 20.9, 23, 68, 95, 0, 0, 1, -68, 0.6, 'online', now, 'BLE', MINE_LAT + 0.0003, MINE_LNG - 0.0002],
-  ['MNR-005', 'Chidi Obi', 'Zone D', 'T4', 510, 290, 95, 0.30, 15, 20.5, 28, 82, 44, 0, 0, 1, -88, 2.1, 'online', now, 'LoRaWAN', MINE_LAT - 0.0008, MINE_LNG + 0.0004],
-  ['MNR-006', 'Fatima Al-Rashid', 'Zone B', 'T2', 275, 145, 58, 0.40, 22, 20.2, 30, 88, 79, 0, 0, 1, -75, 3.4, 'warning', now, 'RFID', MINE_LAT - 0.0004, MINE_LNG + 0.0010],
-  ['MNR-007', 'Emmanuel Sarpong', 'Zone E', 'T5', 620, 340, 112, 0.00, 5, 20.8, 25, 71, 91, 0, 0, 1, -70, 0.8, 'online', now, 'LoRaWAN', MINE_LAT + 0.0015, MINE_LNG + 0.0002],
-  ['MNR-008', 'Aisha Kamara', 'Zone C', 'T3', 420, 195, 82, 0.90, 42, 19.7, 33, 103, 55, 0, 0, 0, -83, 6.2, 'critical', now, 'UWB', MINE_LAT + 0.0008, MINE_LNG - 0.0007],
-  ['MNR-009', 'Kofi Boateng', 'Zone A', 'T1', 145, 90, 48, 0.00, 4, 20.9, 22, 65, 100, 0, 0, 1, -65, 0.4, 'online', now, 'BLE', MINE_LAT + 0.0001, MINE_LNG + 0.0001],
-  ['MNR-010', 'Ishmael Dankwa', 'Zone F', 'T6', 740, 410, 130, 0.20, 10, 20.7, 26, 78, 67, 0, 0, 1, -90, 1.5, 'online', now, 'LoRaWAN', MINE_LAT - 0.0012, MINE_LNG - 0.0009],
-  ['MNR-011', 'Makena Waweru', 'Zone B', 'T2', 260, 175, 65, 0.50, 20, 20.3, 29, 85, 83, 0, 0, 1, -77, 3.0, 'warning', now, 'RFID', MINE_LAT - 0.0006, MINE_LNG + 0.0007],
-  ['MNR-012', 'Nana Yaw Poku', 'Zone D', 'T4', 490, 310, 98, 0.10, 7, 20.8, 27, 74, 58, 0, 0, 1, -86, 1.0, 'online', now, 'LoRaWAN', MINE_LAT - 0.0009, MINE_LNG - 0.0003],
+const workers = [ 
+  // id, name, zone, tunnel, x, y, depth, ch4, co, o2, temp, heart_rate, battery, panic, fall, motion, rssi, risk, status, last_seen, protocol, lat, lng
+  ['MNR-001', 'Rahul Sharma',  'Zone A', 'T1', 170, 90,  30, 0.10, 8,  20.6, 24, 76, 88, 0, 0, 1, -72, 1.2, 'online',  now, 'LoRaWAN', MINE_LAT + 0.0005, MINE_LNG + 0.0003],
+  ['MNR-002', 'Priya Verma',   'Zone B', 'T2', 280, 160, 55, 0.60, 28, 20.1, 31, 94, 72, 0, 0, 1, -79, 4.8, 'warning', now, 'UWB',    MINE_LAT - 0.0002, MINE_LNG + 0.0008],
+  ['MNR-003', 'Amit Singh',    'Zone C', 'T3', 460, 210, 75, 1.20, 55, 19.4, 36, 112,61, 0, 0, 1, -85, 7.9, 'critical',now, 'BLE',    MINE_LAT + 0.0010, MINE_LNG - 0.0005],
+  ['MNR-004', 'Neha Gupta',    'Zone A', 'T1', 170, 130, 35, 0.00, 3,  20.9, 23, 68, 95, 0, 0, 1, -68, 0.6, 'online',  now, 'LoRaWAN', MINE_LAT + 0.0003, MINE_LNG - 0.0002],
+  ['MNR-005', 'Fatima Khan',   'Zone B', 'T2', 350, 160, 60, 0.30, 15, 20.5, 28, 82, 44, 0, 0, 1, -88, 2.1, 'online',  now, 'UWB',    MINE_LAT - 0.0008, MINE_LNG + 0.0004],
+  ['MNR-006', 'Vikram Patel',  'Zone A', 'T4', 350, 310, 90, 0.40, 22, 20.2, 30, 88, 79, 0, 0, 1, -75, 3.4, 'warning', now, 'RFID',   MINE_LAT - 0.0004, MINE_LNG + 0.0010],
+  ['MNR-007', 'Aisha Sheikh',  'Zone C', 'T3', 530, 250, 80, 0.00, 5,  20.8, 25, 71, 91, 0, 0, 1, -70, 0.8, 'online',  now, 'LoRaWAN', MINE_LAT + 0.0015, MINE_LNG + 0.0002],
+  ['MNR-008', 'Rohit Yadav',   'Zone D', 'T5', 680, 280,105, 0.90, 42, 19.7, 33, 103,55, 0, 0, 0, -83, 6.2, 'critical',now, 'UWB',    MINE_LAT + 0.0008, MINE_LNG - 0.0007],
+  ['MNR-009', 'Karan Mehta',   'Zone D', 'T6', 750, 340,120, 0.00, 4,  20.9, 22, 65, 100,0, 0, 1, -65, 0.4, 'online',  now, 'BLE',    MINE_LAT + 0.0001, MINE_LNG + 0.0001],
+  ['MNR-010', 'Sneha Iyer',    'Zone B', 'T2', 230, 160, 58, 0.20, 10, 20.7, 26, 78, 67, 0, 0, 1, -90, 1.5, 'online',  now, 'LoRaWAN', MINE_LAT - 0.0012, MINE_LNG - 0.0009],
+  ['MNR-011', 'Arjun Reddy',   'Zone E', 'T6', 820, 380,125, 0.50, 20, 20.3, 29, 85, 83, 0, 0, 1, -77, 3.0, 'warning', now, 'UWB',    MINE_LAT - 0.0006, MINE_LNG + 0.0007],
+  ['MNR-012', 'Imran Ali',     'Zone F', 'T4', 500, 310, 95, 0.10, 7,  20.8, 27, 74, 58, 0, 0, 1, -86, 1.0, 'online',  now, 'RFID',   MINE_LAT - 0.0009, MINE_LNG - 0.0003],
 ];
 
 const anchors = [

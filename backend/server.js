@@ -72,6 +72,105 @@ function broadcast(type, payload) {
   wss.clients.forEach(c => { if (c.readyState === WebSocket.OPEN) c.send(msg); });
 }
 
+// ── Sensor Health Monitoring System ─────────────────────────────
+// Detect:
+// - No telemetry received (sensor disconnected / wire issue)
+// - Wrong/stuck values (e.g., CH4 stuck at 0 or temp impossible)
+// - Sudden unrealistic jumps (potential sensor glitch)
+//
+// Also creates system alerts + maintains a sensor fault list table
+// for the maintenance dashboard.
+const sensorHealth = {}; // workerId -> in-memory counters (resets on server restart)
+const SENSOR_HEALTH = {
+  OFFLINE_WARN_SEC: parseInt(process.env.SENSOR_OFFLINE_WARN_SEC || '10', 10),
+  OFFLINE_CRIT_SEC: parseInt(process.env.SENSOR_OFFLINE_CRIT_SEC || '30', 10),
+  STUCK_READINGS_WARN: parseInt(process.env.SENSOR_STUCK_READINGS_WARN || '5', 10),
+  STUCK_READINGS_CRIT: parseInt(process.env.SENSOR_STUCK_READINGS_CRIT || '10', 10),
+  ALERT_TTL_MS: parseInt(process.env.SENSOR_ALERT_TTL_MS || process.env.ALERT_TTL_MS || '60000', 10),
+  // Domain assumptions (can be overridden via env)
+  CH4_MAX: parseFloat(process.env.CH4_MAX || '5'), // % (0..5%)
+  CH4_JUMP_WARN: parseFloat(process.env.CH4_JUMP_WARN || '1.0'), // % delta
+  CH4_JUMP_CRIT: parseFloat(process.env.CH4_JUMP_CRIT || '1.6'), // % delta
+  CO_MAX: parseFloat(process.env.CO_MAX || '500'), // ppm
+  O2_MIN: parseFloat(process.env.O2_MIN || '0'), // %
+  O2_MAX: parseFloat(process.env.O2_MAX || '25'), // %
+  TEMP_MIN: parseFloat(process.env.TEMP_MIN || '-20'), // °C
+  TEMP_MAX: parseFloat(process.env.TEMP_MAX || '80'), // °C
+  TEMP_JUMP_WARN: parseFloat(process.env.TEMP_JUMP_WARN || '15'), // °C delta
+  TEMP_JUMP_CRIT: parseFloat(process.env.TEMP_JUMP_CRIT || '25'), // °C delta
+};
+
+function _safeNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function _parseIso(t) {
+  const ms = Date.parse(t);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function getSensorState(workerId) {
+  if (!sensorHealth[workerId]) {
+    sensorHealth[workerId] = {
+      lastPacketAt: null,
+      last: { ch4: null, co: null, o2: null, temp: null },
+      ch4ZeroStreak: 0,
+      ch4MaxStreak: 0,
+      ch4JumpStreak: 0,
+      tempJumpStreak: 0,
+      lastAlertAt: {}, // key -> timestamp
+      lastOfflineLevel: null, // 'warning'|'critical'
+    };
+  }
+  return sensorHealth[workerId];
+}
+
+function shouldThrottle(st, key) {
+  const last = st.lastAlertAt[key];
+  if (!last) return false;
+  return Date.now() - last < SENSOR_HEALTH.ALERT_TTL_MS;
+}
+
+function createSystemSensorAlert({ worker, level, title, desc, sensorKey }) {
+  if (!worker) return;
+  const st = getSensorState(worker.id);
+  const key = `${sensorKey || 'sensor'}::${level}::${title}`;
+  if (shouldThrottle(st, key)) return;
+  st.lastAlertAt[key] = Date.now();
+
+  const id = uuid();
+  db.prepare(`
+    INSERT INTO alerts (id,level,title,desc,worker_id,zone,type,priority,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)
+  `).run(id, level, title, desc || '', worker.id, worker.zone || '', 'SENSOR_FAILURE', (level === 'critical' ? 'critical' : 'warning'), new Date().toISOString());
+
+  // Maintenance dashboard data (fault list)
+  const sensorFaultId = `SFAULT::${worker.id}::${sensorKey || 'telemetry'}`;
+  const nowIso = new Date().toISOString();
+  const existing = db.prepare('SELECT repair_status FROM sensor_faults WHERE id=?').get(sensorFaultId);
+  const repairStatus = existing?.repair_status === 'resolved' ? 'required' : (existing?.repair_status || 'required');
+  const firstDetectedAt = existing?.first_detected_at || nowIso;
+  db.prepare(`
+    INSERT OR REPLACE INTO sensor_faults
+      (id,worker_id,sensor,severity,first_detected_at,last_detected_at,last_active_at,repair_status,notes,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)
+  `).run(
+    sensorFaultId,
+    worker.id,
+    sensorKey || 'telemetry',
+    level,
+    firstDetectedAt,
+    nowIso,
+    worker.last_seen || nowIso,
+    repairStatus,
+    '',
+    nowIso
+  );
+
+  broadcast('NEW_ALERT', { id, level, title, desc, worker_id: worker.id, zone: worker.zone, type: 'SENSOR_FAILURE', priority: (level === 'critical' ? 'critical' : 'warning') });
+}
+
 // ── WebSocket connection → send snapshot ─────────────────────
 wss.on('connection', ws => {
   console.log('[WS] Browser client connected');
@@ -92,6 +191,7 @@ function connectMQTT() {
       mqttClient.on('connect', () => {
         console.log('[MQTT Client] ✅ Connected to broker');
         mqttClient.subscribe('mineguard/helmet/#');
+        mqttClient.subscribe('mineguard/wristband/#');
         mqttClient.subscribe('mineguard/anchor/#');
       });
 
@@ -104,6 +204,8 @@ function connectMQTT() {
 
           if (msgType === 'helmet') {
             handleHelmetUpdate(nodeId, payload);
+          } else if (msgType === 'wristband') {
+            handleWristbandUpdate(nodeId, payload);
           } else if (msgType === 'anchor') {
             handleAnchorUpdate(nodeId, payload);
           }
@@ -137,12 +239,184 @@ function sendNodeDownlink(workerId, payload) {
 // ── Process incoming helmet telemetry packet ──────────────────
 function handleHelmetUpdate(workerId, p) {
   const now = new Date().toISOString();
+  const st = getSensorState(workerId);
 
-  // Preserve existing GPS if the incoming packet doesn't provide it.
-  const existing = db.prepare('SELECT lat,lng FROM workers WHERE id=?').get(workerId) || {};
+  // Preserve existing GPS (if incoming packet doesn't provide it) and grab previous readings for clamping.
+  const existing = db.prepare('SELECT lat,lng,ch4,co,o2,temp,heart_rate,battery,motion,rssi,status,risk,wristband_battery,wristband_status,helmet_status FROM workers WHERE id=?').get(workerId) || {};
 
-  // Calculate risk score (0-10)
-  const risk = calcRisk(p);
+  // If we previously marked telemetry as failed, and we just received a new packet,
+  // automatically move telemetry fault into "resolved".
+  st.lastOfflineLevel = null;
+  {
+    const telemetryFaultId = `SFAULT::${workerId}::telemetry`;
+    const row = db.prepare('SELECT repair_status FROM sensor_faults WHERE id=?').get(telemetryFaultId);
+    if (row && row.repair_status !== 'resolved') {
+      db.prepare(`
+        UPDATE sensor_faults
+        SET repair_status='resolved', last_active_at=?, updated_at=?
+        WHERE id=?
+      `).run(now, now, telemetryFaultId);
+    }
+  }
+
+  // Normalize incoming sensor values (raw, before clamping)
+  const ch4Raw = _safeNum(p.ch4) ?? 0;          // %
+  const coRaw = _safeNum(p.co) ?? 0;            // ppm
+  const o2Raw = _safeNum(p.o2) ?? 20.9;        // %
+  const tempRaw = _safeNum(p.temp) ?? 22;      // °C
+
+  const heartRate = _safeNum(p.heart_rate) ?? 72;
+  const battery = _safeNum(p.battery) ?? 100;
+  const panic = _safeNum(p.panic) ?? 0;
+  const fall = _safeNum(p.fall) ?? 0;
+  const motion = _safeNum(p.motion) ?? 1;
+
+  // Update in-memory streak counters (based on raw inputs)
+  if (Math.abs(ch4Raw) < 1e-6) st.ch4ZeroStreak++; else st.ch4ZeroStreak = 0;
+  if (ch4Raw >= SENSOR_HEALTH.CH4_MAX - 1e-6) st.ch4MaxStreak++; else st.ch4MaxStreak = 0;
+
+  const lastCh4ForJump = st.last.ch4 ?? _safeNum(existing.ch4) ?? ch4Raw;
+  const ch4Delta = Math.abs(ch4Raw - lastCh4ForJump);
+  if (ch4Delta >= SENSOR_HEALTH.CH4_JUMP_WARN) st.ch4JumpStreak++; else st.ch4JumpStreak = 0;
+
+  const lastTempForJump = st.last.temp ?? _safeNum(existing.temp) ?? tempRaw;
+  const tempDelta = Math.abs(tempRaw - lastTempForJump);
+  if (tempDelta >= SENSOR_HEALTH.TEMP_JUMP_WARN) st.tempJumpStreak++; else st.tempJumpStreak = 0;
+
+  // Range clamp invalid readings so spurious safety alerts don't fire.
+  // We still keep the raw streak counters for failure detection.
+  let ch4 = ch4Raw, co = coRaw, o2 = o2Raw, temp = tempRaw;
+  const clampFallback = (key, fallback) => {
+    const n = _safeNum(existing[key]);
+    return n === null ? fallback : n;
+  };
+
+  const sensorFaultNow = []; // list of faults to report for this update
+
+  // Range checks
+  if (ch4Raw < 0 || ch4Raw > SENSOR_HEALTH.CH4_MAX) {
+    sensorFaultNow.push({
+      sensorKey: 'ch4',
+      level: 'critical',
+      title: `SENSOR_FAILURE: CH4 sensor returned invalid value`,
+      desc: `${workerId}: CH4=${ch4Raw}% outside expected range 0..${SENSOR_HEALTH.CH4_MAX}%`
+    });
+    ch4 = clampFallback('ch4', 0);
+  }
+  if (coRaw < 0 || coRaw > SENSOR_HEALTH.CO_MAX) {
+    sensorFaultNow.push({
+      sensorKey: 'co',
+      level: 'warning',
+      title: `SENSOR_FAILURE: CO sensor returned invalid value`,
+      desc: `${workerId}: CO=${coRaw}ppm outside expected range 0..${SENSOR_HEALTH.CO_MAX}ppm`
+    });
+    co = clampFallback('co', 0);
+  }
+  if (o2Raw < SENSOR_HEALTH.O2_MIN || o2Raw > SENSOR_HEALTH.O2_MAX) {
+    sensorFaultNow.push({
+      sensorKey: 'o2',
+      level: 'critical',
+      title: `SENSOR_FAILURE: O2 sensor returned invalid value`,
+      desc: `${workerId}: O2=${o2Raw}% outside expected range ${SENSOR_HEALTH.O2_MIN}..${SENSOR_HEALTH.O2_MAX}%`
+    });
+    o2 = clampFallback('o2', 20.9);
+  }
+  if (tempRaw < SENSOR_HEALTH.TEMP_MIN || tempRaw > SENSOR_HEALTH.TEMP_MAX) {
+    sensorFaultNow.push({
+      sensorKey: 'temp',
+      level: 'critical',
+      title: `SENSOR_FAILURE: Temp sensor impossible reading`,
+      desc: `${workerId}: Temp=${tempRaw}°C outside expected range ${SENSOR_HEALTH.TEMP_MIN}..${SENSOR_HEALTH.TEMP_MAX}°C`
+    });
+    temp = clampFallback('temp', 22);
+  }
+
+  // Stuck / not responding detection (CH4)
+  if (st.ch4ZeroStreak >= SENSOR_HEALTH.STUCK_READINGS_CRIT) {
+    sensorFaultNow.push({
+      sensorKey: 'ch4',
+      level: 'critical',
+      title: `SENSOR_FAILURE: CH4 sensor not responding (stuck at 0)`,
+      desc: `${workerId}: CH4 remained at 0% for ${st.ch4ZeroStreak} consecutive packets`
+    });
+  } else if (st.ch4ZeroStreak >= SENSOR_HEALTH.STUCK_READINGS_WARN) {
+    sensorFaultNow.push({
+      sensorKey: 'ch4',
+      level: 'warning',
+      title: `SENSOR_FAILURE: CH4 sensor not responding (stuck at 0)`,
+      desc: `${workerId}: CH4 remained at 0% for ${st.ch4ZeroStreak} consecutive packets`
+    });
+  }
+
+  if (st.ch4MaxStreak >= SENSOR_HEALTH.STUCK_READINGS_CRIT) {
+    sensorFaultNow.push({
+      sensorKey: 'ch4',
+      level: 'critical',
+      title: `SENSOR_FAILURE: CH4 sensor not responding (stuck at max)`,
+      desc: `${workerId}: CH4 remained at ~${SENSOR_HEALTH.CH4_MAX}% for ${st.ch4MaxStreak} consecutive packets`
+    });
+  } else if (st.ch4MaxStreak >= SENSOR_HEALTH.STUCK_READINGS_WARN) {
+    sensorFaultNow.push({
+      sensorKey: 'ch4',
+      level: 'warning',
+      title: `SENSOR_FAILURE: CH4 sensor not responding (stuck at max)`,
+      desc: `${workerId}: CH4 remained at ~${SENSOR_HEALTH.CH4_MAX}% for ${st.ch4MaxStreak} consecutive packets`
+    });
+  }
+
+  // Sudden unrealistic jumps (CH4 + Temp)
+  if (st.ch4JumpStreak >= 3) {
+    sensorFaultNow.push({
+      sensorKey: 'ch4',
+      level: 'critical',
+      title: `SENSOR_FAILURE: CH4 sensor unstable (sudden jumps)`,
+      desc: `${workerId}: CH4 jumped by ${ch4Delta.toFixed(2)}% in successive packets`
+    });
+  } else if (st.ch4JumpStreak >= 2) {
+    sensorFaultNow.push({
+      sensorKey: 'ch4',
+      level: 'warning',
+      title: `SENSOR_FAILURE: CH4 sensor unstable (sudden jumps)`,
+      desc: `${workerId}: CH4 jumped by ${ch4Delta.toFixed(2)}% in successive packets`
+    });
+  }
+
+  if (st.tempJumpStreak >= 3) {
+    sensorFaultNow.push({
+      sensorKey: 'temp',
+      level: 'critical',
+      title: `SENSOR_FAILURE: Temp sensor unstable (sudden jumps)`,
+      desc: `${workerId}: Temp changed by ${tempDelta.toFixed(1)}°C in successive packets`
+    });
+  } else if (st.tempJumpStreak >= 2) {
+    sensorFaultNow.push({
+      sensorKey: 'temp',
+      level: 'warning',
+      title: `SENSOR_FAILURE: Temp sensor unstable (sudden jumps)`,
+      desc: `${workerId}: Temp changed by ${tempDelta.toFixed(1)}°C in successive packets`
+    });
+  }
+
+  // Pick the overall severity for UI coloring.
+  const hasCritical = sensorFaultNow.some(f => f.level === 'critical');
+  const hasWarning = sensorFaultNow.some(f => f.level === 'warning');
+  const sensorStatus = hasCritical ? 'sensor_fault_critical' : (hasWarning ? 'sensor_fault_warning' : null);
+
+  // Calculate risk based on clamped/sanitized values to avoid spurious hazards.
+  const risk = calcRisk({
+    ...p,
+    ch4,
+    co,
+    o2,
+    temp,
+    heart_rate: heartRate,
+    panic,
+    fall,
+    motion,
+  });
+
+  const statusNormal = getStatus({ panic, fall, motion }, risk);
+  const status = sensorStatus || statusNormal;
 
   const worker = {
     id: workerId,
@@ -152,39 +426,60 @@ function handleHelmetUpdate(workerId, p) {
     x: p.x ?? 0,
     y: p.y ?? 0,
     depth: p.depth ?? 0,
-    ch4: p.ch4 ?? 0,    // methane ppm
-    co: p.co ?? 0,    // carbon monoxide ppm
-    o2: p.o2 ?? 20.9, // oxygen %
-    temp: p.temp ?? 22,   // ambient °C
-    heart_rate: p.heart_rate ?? 72,
-    battery: p.battery ?? 100,
-    panic: p.panic ?? 0,
-    fall: p.fall ?? 0,
-    motion: p.motion ?? 1,
+    ch4,
+    co,
+    o2,
+    temp,
+    heart_rate: heartRate,
+    battery,
+    panic,
+    fall,
+    motion,
     rssi: p.rssi ?? -80,
     risk,
-    status: getStatus(p, risk),
+    status,
     last_seen: now,
     protocol: p.protocol ?? 'LoRaWAN',
     lat: p.lat ?? existing.lat ?? 0,
     lng: p.lng ?? existing.lng ?? 0,
+    helmet_status: 'online',
+    wristband_status: existing.wristband_status ?? 'offline',
+    wristband_battery: existing.wristband_battery ?? 100,
   };
+
+  // Device health: helmet marked online
+  try {
+    const prevHelmet = getDevice(workerId, 'helmet');
+    const prevStatus = prevHelmet?.status || 'offline';
+    upsertDevice(workerId, 'helmet', { battery: worker.battery, last_seen: now, status: 'online' });
+    if (prevStatus !== 'online') {
+      broadcast('DEVICE_STATUS_UPDATE', {
+        deviceId: getDeviceId(workerId, 'helmet'),
+        type: 'helmet',
+        status: 'online',
+        last_seen: now,
+      });
+    }
+  } catch (e) {
+    console.warn('[DeviceHealth] helmet upsert failed:', e.message);
+  }
 
   // Upsert worker
   db.prepare(`
-    INSERT INTO workers (id,name,zone,tunnel,x,y,depth,ch4,co,o2,temp,heart_rate,battery,panic,fall,motion,rssi,risk,status,last_seen,protocol,lat,lng)
-    VALUES (@id,@name,@zone,@tunnel,@x,@y,@depth,@ch4,@co,@o2,@temp,@heart_rate,@battery,@panic,@fall,@motion,@rssi,@risk,@status,@last_seen,@protocol,@lat,@lng)
+    INSERT INTO workers (id,name,zone,tunnel,x,y,depth,ch4,co,o2,temp,heart_rate,battery,wristband_battery,helmet_status,wristband_status,panic,fall,motion,rssi,risk,status,last_seen,protocol,lat,lng)
+    VALUES (@id,@name,@zone,@tunnel,@x,@y,@depth,@ch4,@co,@o2,@temp,@heart_rate,@battery,@wristband_battery,@helmet_status,@wristband_status,@panic,@fall,@motion,@rssi,@risk,@status,@last_seen,@protocol,@lat,@lng)
     ON CONFLICT(id) DO UPDATE SET
       zone=excluded.zone,tunnel=excluded.tunnel,x=excluded.x,y=excluded.y,depth=excluded.depth,
       ch4=excluded.ch4,co=excluded.co,o2=excluded.o2,temp=excluded.temp,
-      heart_rate=excluded.heart_rate,battery=excluded.battery,
+      heart_rate=excluded.heart_rate,battery=excluded.battery,wristband_battery=excluded.wristband_battery,
+      helmet_status=excluded.helmet_status,wristband_status=excluded.wristband_status,
       panic=excluded.panic,fall=excluded.fall,motion=excluded.motion,
       rssi=excluded.rssi,risk=excluded.risk,status=excluded.status,
       last_seen=excluded.last_seen,protocol=excluded.protocol,
       lat=excluded.lat,lng=excluded.lng
   `).run(worker);
 
-  // Log telemetry
+  // Log telemetry (sanitized for safe operations)
   db.prepare(`
     INSERT INTO telemetry (id,worker_id,zone,tunnel,x,y,depth,ch4,co,o2,temp,heart_rate,battery,panic,fall,rssi,risk,created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -192,11 +487,28 @@ function handleHelmetUpdate(workerId, p) {
     worker.ch4, worker.co, worker.o2, worker.temp, worker.heart_rate,
     worker.battery, worker.panic, worker.fall, worker.rssi, worker.risk, now);
 
-  // Auto-generate safety alerts
+  // Auto-generate safety alerts (uses sanitized values)
   checkSafetyThresholds(worker);
+
+  // Report sensor faults (multi-level reporting) to DB + WS
+  if (sensorFaultNow.length) {
+    sensorFaultNow.forEach(f => {
+      createSystemSensorAlert({
+        worker,
+        level: f.level,
+        title: f.title,
+        desc: f.desc,
+        sensorKey: f.sensorKey,
+      });
+    });
+  }
 
   // Push live update to dashboard
   broadcast('WORKER_UPDATE', worker);
+
+  // Update last raw sensor values for jump/stuck detection
+  st.last = { ch4: ch4Raw, co: coRaw, o2: o2Raw, temp: tempRaw };
+  st.lastPacketAt = Date.now();
 }
 
 function handleAnchorUpdate(anchorId, p) {
@@ -207,6 +519,281 @@ function handleAnchorUpdate(anchorId, p) {
   `).run(anchorId, p.tunnel ?? 'T1', p.x ?? 0, p.y ?? 0, p.depth ?? 0,
     p.rssi ?? -70, p.status ?? 'online', new Date().toISOString());
   broadcast('ANCHOR_UPDATE', { id: anchorId, ...p });
+}
+
+// ── Smart Wristband support ────────────────────────────────
+const DEVICE_OFFLINE_SEC = parseInt(process.env.DEVICE_OFFLINE_SEC || '15', 10);
+const deviceHealthMem = {}; // workerId -> { wristOfflineReportedAt, bothOfflineReportedAt }
+
+function getDeviceId(workerId, type) {
+  return `${workerId}:${type}`;
+}
+
+function parseIsoMs(iso) {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function upsertDevice(workerId, type, { battery, last_seen, status }) {
+  const id = getDeviceId(workerId, type);
+  db.prepare(`
+    INSERT INTO devices (id,worker_id,type,battery,last_seen,status)
+    VALUES (?,?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET
+      battery=excluded.battery,
+      last_seen=excluded.last_seen,
+      status=excluded.status
+  `).run(id, workerId, type, battery ?? 100, last_seen, status ?? 'online');
+}
+
+function getDevice(workerId, type) {
+  return db.prepare('SELECT * FROM devices WHERE worker_id=? AND type=?').get(workerId, type) || null;
+}
+
+function calcWristbandRisk(p) {
+  // Minimal wristband-only risk estimation (used when helmet is missing)
+  if (p.sos) return 10;
+  let score = 0;
+  if (p.movement === false) score += 3;
+  if ((p.battery ?? 100) < 20) score += 2;
+  if (typeof p.signal === 'number' && p.signal < -90) score += 2;
+  if (typeof p.signal === 'number' && p.signal > -60) score += 0.5; // very strong signal is not an issue
+  return Math.min(10, +score.toFixed(1));
+}
+
+function createDeviceStatusAlert({ worker, level, title, desc, type, priority }) {
+  const id = uuid();
+  db.prepare(`INSERT INTO alerts (id,level,title,desc,worker_id,zone,type,priority,created_at)
+              VALUES (?,?,?,?,?,?,?,?,?)`)
+    .run(id, level, title, desc || '', worker.id, worker.zone || '', type || '', priority || 'warning', new Date().toISOString());
+  broadcast('NEW_ALERT', { id, level, title, desc, worker_id: worker.id, zone: worker.zone || '', type, priority });
+}
+
+function handleWristbandUpdate(workerId, p) {
+  const now = new Date().toISOString();
+  const battery = _safeNum(p.battery) ?? 100;
+  const movement = !!p.movement;
+  const sos = !!p.sos;
+  const signal = _safeNum(p.signal);
+
+  const prevWrist = getDevice(workerId, 'wristband');
+  const prevWristStatus = prevWrist?.status || 'offline';
+  upsertDevice(workerId, 'wristband', { battery, last_seen: now, status: 'online' });
+
+  // Ensure worker exists (must work even when helmet data is missing).
+  const existingWorker = db.prepare('SELECT * FROM workers WHERE id=?').get(workerId);
+  const workerRow = existingWorker || { id: workerId, name: workerId, zone: 'Zone A', tunnel: 'T1' };
+
+  const helmetDev = getDevice(workerId, 'helmet');
+  const helmetOnline = (helmetDev?.status === 'online');
+
+  // Update worker wristband-related fields
+  const motion = movement ? 1 : 0;
+  const updateMotionRssiSql = `
+    UPDATE workers SET
+      wristband_battery=?,
+      wristband_status='online',
+      motion=?,
+      rssi=?,
+      last_seen=?,
+      protocol=COALESCE(protocol,'LoRaWAN')
+    WHERE id=?
+  `;
+  const updateRes = db.prepare(updateMotionRssiSql).run(battery, motion, signal ?? (workerRow.rssi ?? -80), now, workerId);
+
+  // If there was no worker row, insert minimal worker defaults.
+  if (!existingWorker) {
+    db.prepare(`
+      INSERT INTO workers (id,name,zone,tunnel,wristband_battery,wristband_status,motion,rssi,risk,status,last_seen,helmet_status,battery,protocol,lat,lng)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      workerId,
+      workerRow.name,
+      workerRow.zone || 'Zone A',
+      workerRow.tunnel || 'T1',
+      battery,
+      'online',
+      motion,
+      signal ?? -80,
+      0,
+      helmetOnline ? 'online' : 'degraded_mode',
+      now,
+      'offline',
+      100,
+      workerRow.protocol || 'LoRaWAN',
+      workerRow.lat || 0,
+      workerRow.lng || 0
+    );
+  }
+
+  const nowWorker = db.prepare('SELECT * FROM workers WHERE id=?').get(workerId);
+
+  // Status/risk mode selection
+  if (sos) {
+    db.prepare(`UPDATE workers SET status='emergency', risk=10 WHERE id=?`).run(workerId);
+    if (prevWristStatus !== 'online') {
+      // Device transitioned online; we still want SOS to be prominent.
+      broadcast('DEVICE_STATUS_UPDATE', { deviceId: getDeviceId(workerId, 'wristband'), type: 'wristband', status: 'online', last_seen: now });
+    }
+    createDeviceStatusAlert({
+      worker: { ...nowWorker, zone: nowWorker.zone },
+      level: 'emergency',
+      type: 'MANUAL_SOS',
+      priority: 'critical',
+      title: `🚨 MANUAL SOS TRIGGERED — ${nowWorker.name}`,
+      desc: `Worker ${nowWorker.id} triggered SOS from wristband. Battery=${battery}%, Signal=${signal ?? '—'}, Movement=${movement ? 'moving' : 'stationary'}.`,
+    });
+    broadcast('WRISTBAND_UPDATE', { workerId, ...p, battery, movement, sos, signal, ts: Date.now() });
+    return;
+  }
+
+  // When helmet is missing, we enter degraded mode and continue tracking via wristband.
+  if (!helmetOnline) {
+    if (nowWorker?.status !== 'emergency') {
+      const risk = calcWristbandRisk({ battery, movement, sos, signal });
+      db.prepare(`UPDATE workers SET status='degraded_mode', risk=? WHERE id=?`).run(risk, workerId);
+    }
+  }
+
+  // Device status transition event
+  const updatedDev = getDevice(workerId, 'wristband');
+  if (prevWristStatus !== (updatedDev?.status || 'online')) {
+    broadcast('DEVICE_STATUS_UPDATE', { deviceId: getDeviceId(workerId, 'wristband'), type: 'wristband', status: updatedDev.status, last_seen: now });
+  }
+  broadcast('WRISTBAND_UPDATE', { workerId, battery, movement, sos, signal, ts: Date.now() });
+  // Push live update to dashboard
+  broadcast('WORKER_UPDATE', db.prepare('SELECT * FROM workers WHERE id=?').get(workerId));
+}
+
+function checkDeviceHealth() {
+  const nowMs = Date.now();
+  const warnMs = DEVICE_OFFLINE_SEC * 1000;
+  const workers = db.prepare('SELECT id,name,zone,status,helmet_status,wristband_status,wristband_battery FROM workers').all() || [];
+
+  workers.forEach(w => {
+    const helmet = getDevice(w.id, 'helmet');
+    const wrist = getDevice(w.id, 'wristband');
+
+    const helmetLastMs = parseIsoMs(helmet?.last_seen);
+    const wristLastMs = parseIsoMs(wrist?.last_seen);
+
+    const helmetOnlineDesired = helmetLastMs !== null && (nowMs - helmetLastMs) <= warnMs;
+    const wristOnlineDesired = wristLastMs !== null && (nowMs - wristLastMs) <= warnMs;
+
+    const helmetDesiredStatus = helmetOnlineDesired ? 'online' : 'offline';
+    const wristDesiredStatus = wristOnlineDesired ? 'online' : 'offline';
+
+    // Initialize memory
+    if (!deviceHealthMem[w.id]) deviceHealthMem[w.id] = { wristOfflineReported: false, bothOfflineReported: false };
+
+    const prevHelmetStatus = helmet?.status || w.helmet_status || 'offline';
+    const prevWristStatus = wrist?.status || w.wristband_status || 'offline';
+
+    // Update devices + worker statuses when they change
+    if (prevHelmetStatus !== helmetDesiredStatus) {
+      if (helmet) {
+        upsertDevice(w.id, 'helmet', { battery: helmet.battery, last_seen: helmet.last_seen, status: helmetDesiredStatus });
+      }
+      db.prepare(`UPDATE workers SET helmet_status=? WHERE id=?`).run(helmetDesiredStatus, w.id);
+      broadcast('DEVICE_STATUS_UPDATE', { deviceId: getDeviceId(w.id, 'helmet'), type: 'helmet', status: helmetDesiredStatus, last_seen: helmet?.last_seen || null });
+    }
+
+    if (prevWristStatus !== wristDesiredStatus) {
+      if (wrist) {
+        upsertDevice(w.id, 'wristband', { battery: wrist.battery, last_seen: wrist.last_seen, status: wristDesiredStatus });
+      }
+      db.prepare(`UPDATE workers SET wristband_status=? WHERE id=?`).run(wristDesiredStatus, w.id);
+      broadcast('DEVICE_STATUS_UPDATE', { deviceId: getDeviceId(w.id, 'wristband'), type: 'wristband', status: wristDesiredStatus, last_seen: wrist?.last_seen || null });
+
+      // Generate DEVICE_OFFLINE alert once per offline transition
+      if (wristDesiredStatus === 'offline' && prevWristStatus === 'online') {
+        if (!deviceHealthMem[w.id].wristOfflineReported) {
+          deviceHealthMem[w.id].wristOfflineReported = true;
+          createDeviceStatusAlert({
+            worker: db.prepare('SELECT * FROM workers WHERE id=?').get(w.id),
+            level: 'warning',
+            type: 'DEVICE_OFFLINE',
+            priority: 'warning',
+            title: `⚠ DEVICE_OFFLINE — Wristband for ${w.name}`,
+            desc: `No wristband telemetry received for > ${DEVICE_OFFLINE_SEC}s.`,
+          });
+        }
+      }
+    }
+
+    // Reset wrist offline report when it comes back online
+    if (wristDesiredStatus === 'online' && deviceHealthMem[w.id].wristOfflineReported) {
+      deviceHealthMem[w.id].wristOfflineReported = false;
+    }
+
+    // Overall worker mode logic
+    const worker = db.prepare('SELECT * FROM workers WHERE id=?').get(w.id);
+    const helmetOnline = helmetOnlineDesired;
+    const wristOnline = wristOnlineDesired;
+
+    if (worker?.status !== 'emergency') {
+      if (wristOnline && !helmetOnline) {
+        db.prepare(`UPDATE workers SET status='degraded_mode' WHERE id=?`).run(w.id);
+      } else if (!wristOnline && !helmetOnline) {
+        db.prepare(`UPDATE workers SET status='offline', risk=10 WHERE id=?`).run(w.id);
+        if (!deviceHealthMem[w.id].bothOfflineReported) {
+          deviceHealthMem[w.id].bothOfflineReported = true;
+          createDeviceStatusAlert({
+            worker: { ...worker, zone: worker.zone },
+            level: 'emergency',
+            type: 'DEVICE_OFFLINE',
+            priority: 'critical',
+            title: `🚨 EMERGENCY — No helmet & wristband telemetry (${w.name})`,
+            desc: `Both helmet and wristband missing for > ${DEVICE_OFFLINE_SEC}s. Immediate rescue/verification required.`,
+          });
+        }
+      } else if (helmetOnline && wristOnline) {
+        deviceHealthMem[w.id].bothOfflineReported = false;
+        if (worker.status === 'offline' || worker.status === 'degraded_mode') {
+          db.prepare(`UPDATE workers SET status='online', risk=0 WHERE id=?`).run(w.id);
+        }
+      }
+    }
+  });
+}
+
+// ── Sensor offline detection (no telemetry received) ─────────────
+function checkSensorNoData() {
+  const nowMs = Date.now();
+  const warnMs = SENSOR_HEALTH.OFFLINE_WARN_SEC * 1000;
+  const critMs = SENSOR_HEALTH.OFFLINE_CRIT_SEC * 1000;
+
+  const workers = db.prepare('SELECT id,name,zone FROM workers').all();
+  workers.forEach(w => {
+    const helmetDev = getDevice(w.id, 'helmet');
+    const lastMs = parseIsoMs(helmetDev?.last_seen);
+    if (lastMs === null) return; // no helmet device data recorded yet
+
+    const ageMs = nowMs - lastMs;
+    let desired = null; // 'warning'|'critical'
+    if (ageMs >= critMs) desired = 'critical';
+    else if (ageMs >= warnMs) desired = 'warning';
+
+    const st = getSensorState(w.id);
+    if (!desired) {
+      // Telemetry is back; actual status will be refreshed on next handleHelmetUpdate.
+      st.lastOfflineLevel = null;
+      return;
+    }
+
+    if (st.lastOfflineLevel === desired) return; // already reported this stage
+    st.lastOfflineLevel = desired;
+
+    createSystemSensorAlert({
+      worker: { ...w, last_seen: helmetDev.last_seen },
+      level: desired === 'critical' ? 'critical' : 'warning',
+      sensorKey: 'telemetry',
+      title: desired === 'critical'
+        ? `SENSOR_FAILURE: Telemetry not received (disconnected)`
+        : `SENSOR_FAILURE: Telemetry not received (warning)`,
+      desc: `${w.id}: no telemetry update for ~${Math.floor(ageMs / 1000)}s (last seen: ${helmetDev.last_seen})`,
+    });
+  });
 }
 
 // ── Safety risk score 0-10 ────────────────────────────────────
@@ -282,9 +869,9 @@ function checkSafetyThresholds(w) {
     }
     checkSafetyThresholds._lastAlert[alertKey] = now;
 
-    db.prepare(`INSERT INTO alerts (id,level,title,desc,worker_id,zone,created_at) VALUES (?,?,?,?,?,?,?)`)
-      .run(uuid(), a.level, a.title, a.desc, a.worker_id ?? '', w.zone ?? '', new Date().toISOString());
-    broadcast('NEW_ALERT', a);
+    db.prepare(`INSERT INTO alerts (id,level,title,desc,worker_id,zone,type,priority,created_at) VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(uuid(), a.level, a.title, a.desc, a.worker_id ?? '', w.zone ?? '', a.type || '', a.priority || (a.level === 'emergency' || a.level === 'critical' ? 'critical' : 'warning'), new Date().toISOString());
+    broadcast('NEW_ALERT', { ...a, type: a.type || '', priority: a.priority || (a.level === 'emergency' || a.level === 'critical' ? 'critical' : 'warning') });
     // Auto-notify admin for critical/emergency alerts (throttled per worker)
     if ((a.level === 'emergency' || a.level === 'critical') && ADMIN_PHONE) {
       const notifyKey = `${w.id}-${a.level}`;
@@ -395,6 +982,23 @@ app.post('/api/telemetry', (req, res) => {
   }
 });
 
+// Smart Wristband HTTP ingest (minimal telemetry + manual SOS)
+// POST /api/wristband
+// Body example: { worker_id:"MNR-001", battery:90, movement:true, sos:false, signal:-78 }
+app.post('/api/wristband', (req, res) => {
+  try {
+    const d = req.body;
+    if (!d || typeof d !== 'object') return res.status(400).json({ error: 'Invalid JSON body' });
+    const workerId = d.worker_id || d.id || d.device_id;
+    if (!workerId) return res.status(400).json({ error: 'worker_id required' });
+    handleWristbandUpdate(workerId, d);
+    res.json({ ok: true, worker_id: workerId, received: new Date().toISOString(), status: 'ingested' });
+  } catch (err) {
+    console.error('[Wristband] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // GET /api/telemetry — returns recent telemetry (existing behaviour kept below)
 
 // Workers ──────────────────────────────────────────────────
@@ -409,13 +1013,13 @@ app.get('/api/workers/:id', (req, res) => {
 });
 
 app.post('/api/workers', (req, res) => {
-  const { id, name, zone = 'Zone A', tunnel = 'T1', protocol = 'LoRaWAN' } = req.body;
+  const { id, name, zone = 'Zone A', tunnel = 'T1', protocol = 'LoRaWAN', shift = 'A' } = req.body;
   if (!id || !name) return res.status(400).json({ error: 'id and name required' });
   db.prepare(`
-    INSERT INTO workers (id,name,zone,tunnel,x,y,depth,ch4,co,o2,temp,heart_rate,battery,panic,fall,motion,rssi,risk,status,last_seen,protocol)
-    VALUES (?,?,?,?,0,0,0,0,0,20.9,22,72,100,0,0,1,-80,0,'online',?,?)
+    INSERT INTO workers (id,name,zone,tunnel,shift,x,y,depth,ch4,co,o2,temp,heart_rate,battery,wristband_battery,helmet_status,wristband_status,panic,fall,motion,rssi,risk,status,last_seen,protocol)
+    VALUES (?,?,?,?,?,0,0,0,0,0,20.9,22,72,100,100,'offline','offline',0,0,1,-80,0,'online',?,?)
     ON CONFLICT(id) DO NOTHING
-  `).run(id, name, zone, tunnel, new Date().toISOString(), protocol);
+  `).run(id, name, zone, tunnel, shift, new Date().toISOString(), protocol);
   broadcast('WORKER_ADDED', { id, name, zone, tunnel });
   res.status(201).json({ ok: true, id });
 });
@@ -445,10 +1049,13 @@ app.get('/api/telemetry', (req, res) => {
 
 // Alerts ───────────────────────────────────────────────────
 app.get('/api/alerts', (req, res) => {
-  const { level, limit = 100 } = req.query;
+  const { level, type, limit = 100 } = req.query;
   let q = 'SELECT * FROM alerts';
   const p = [];
-  if (level) { q += ' WHERE level=?'; p.push(level); }
+  const where = [];
+  if (level) { where.push('level=?'); p.push(level); }
+  if (type) { where.push('type=?'); p.push(type); }
+  if (where.length) q += ' WHERE ' + where.join(' AND ');
   q += ` ORDER BY created_at DESC LIMIT ${parseInt(limit)}`;
   res.json(db.prepare(q).all(...p));
 });
@@ -465,6 +1072,44 @@ app.post('/api/alerts', (req, res) => {
 
 app.delete('/api/alerts/:id', (req, res) => {
   db.prepare('DELETE FROM alerts WHERE id=?').run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ── Sensor Faults / Maintenance ────────────────────────────────
+// Tracks faulty sensors (including disconnected telemetry) and repair status.
+app.get('/api/sensor-faults', (req, res) => {
+  const { unresolvedOnly = 'true', limit = '200' } = req.query;
+  const lim = parseInt(limit, 10);
+
+  let q = `SELECT sf.*, w.name as worker_name, w.zone as worker_zone
+           FROM sensor_faults sf
+           LEFT JOIN workers w ON w.id=sf.worker_id`;
+  const p = [];
+  if (String(unresolvedOnly) !== 'false') {
+    q += ' WHERE sf.repair_status != ?';
+    p.push('resolved');
+  }
+  q += ' ORDER BY sf.last_detected_at DESC LIMIT ?';
+  p.push(Number.isFinite(lim) ? lim : 200);
+
+  res.json(db.prepare(q).all(...p));
+});
+
+app.post('/api/sensor-faults/:id/resolve', (req, res) => {
+  const { notes } = req.body || {};
+  const id = req.params.id;
+  const row = db.prepare('SELECT id FROM sensor_faults WHERE id=?').get(id);
+  if (!row) return res.status(404).json({ error: 'Fault record not found' });
+
+  const nowIso = new Date().toISOString();
+  db.prepare(`
+    UPDATE sensor_faults
+    SET repair_status='resolved',
+        notes=?,
+        updated_at=?
+    WHERE id=?
+  `).run(notes || '', nowIso, id);
+
   res.json({ ok: true });
 });
 
@@ -517,7 +1162,64 @@ app.get('/api/stats', (req, res) => {
   const ch4Sensors = db.prepare('SELECT COUNT(*) as n FROM workers WHERE ch4 > 0.5').get().n;
   const loraOnline = mqttClient?.connected || false;
   const zones = db.prepare("SELECT zone, COUNT(*) as count FROM workers GROUP BY zone").all();
-  res.json({ totalWorkers, emergencies, criticals, avgRisk: +avgRisk.toFixed(1), activeAlerts, ch4Sensors, loraOnline, zones });
+  const settings = getSettingsJSON() || {};
+
+  function parseShiftRange(s) {
+    // "06:00-18:00" -> { startMin, endMin }
+    if (!s || typeof s !== 'string' || !s.includes('-')) return null;
+    const [a, b] = s.split('-').map(x => x.trim());
+    const toMin = (t) => {
+      const [hh, mm] = String(t).split(':').map(n => parseInt(n, 10));
+      if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null;
+      return hh * 60 + mm;
+    };
+    const startMin = toMin(a);
+    const endMin = toMin(b);
+    if (startMin === null || endMin === null) return null;
+    return { startMin, endMin, raw: s };
+  }
+
+  function isInRange(nowMin, r) {
+    if (!r) return false;
+    if (r.startMin === r.endMin) return true;
+    // Handles overnight ranges (e.g. 18:00-06:00)
+    if (r.startMin < r.endMin) return nowMin >= r.startMin && nowMin < r.endMin;
+    return nowMin >= r.startMin || nowMin < r.endMin;
+  }
+
+  const now = new Date();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const shiftAR = parseShiftRange(settings.shiftA || '06:00-18:00');
+  const shiftBR = parseShiftRange(settings.shiftB || '18:00-06:00');
+  const currentShift = isInRange(nowMin, shiftAR) ? 'A' : (isInRange(nowMin, shiftBR) ? 'B' : 'A');
+  const currentShiftRange = (currentShift === 'A' ? (shiftAR?.raw || '06:00-18:00') : (shiftBR?.raw || '18:00-06:00'));
+
+  const shiftCounts = db.prepare("SELECT shift, COUNT(*) as n FROM workers GROUP BY shift").all() || [];
+  const byShift = { A: 0, B: 0 };
+  shiftCounts.forEach(r => { if (r.shift === 'A' || r.shift === 'B') byShift[r.shift] = r.n; });
+
+  // Headcount "working" = assigned to shift AND not offline
+  const activeShiftCounts = db.prepare("SELECT shift, COUNT(*) as n FROM workers WHERE status!='offline' GROUP BY shift").all() || [];
+  const activeByShift = { A: 0, B: 0 };
+  activeShiftCounts.forEach(r => { if (r.shift === 'A' || r.shift === 'B') activeByShift[r.shift] = r.n; });
+
+  res.json({
+    totalWorkers,
+    emergencies,
+    criticals,
+    avgRisk: +avgRisk.toFixed(1),
+    activeAlerts,
+    ch4Sensors,
+    loraOnline,
+    zones,
+    headcount: {
+      byShift,
+      activeByShift,
+      currentShift,
+      currentShiftRange,
+      currentShiftActive: activeByShift[currentShift] || 0,
+    },
+  });
 });
 
 // AI Chat Proxy (Groq primary, Claude fallback) ─────────────────────
@@ -1010,6 +1712,20 @@ setTimeout(() => {
   setInterval(runAndCacheOptimization, OPTIM_INTERVAL);
 }, 5000);
 
+// Run sensor "no telemetry received" checks periodically.
+const SENSOR_HEALTH_INTERVAL_MS = parseInt(process.env.SENSOR_HEALTH_INTERVAL_MS || '3000', 10);
+setTimeout(() => {
+  checkSensorNoData();
+  setInterval(checkSensorNoData, SENSOR_HEALTH_INTERVAL_MS);
+}, 5000);
+
+// Run smart device health checks periodically (helmet + wristband).
+const DEVICE_HEALTH_INTERVAL_MS = parseInt(process.env.DEVICE_HEALTH_INTERVAL_MS || '3000', 10);
+setTimeout(() => {
+  checkDeviceHealth();
+  setInterval(checkDeviceHealth, DEVICE_HEALTH_INTERVAL_MS);
+}, 5000);
+
 app.get('/api/optimization/report', (req, res) => {
   if (!lastOptimResult) {
     // Run on demand if not yet cached
@@ -1188,6 +1904,7 @@ db.ready.then(() => {
         intervalMs: 3000,
         anchorsIntervalMs: 15000,
         onHelmet: (workerId, payload) => handleHelmetUpdate(workerId, payload),
+        onWristband: (workerId, payload) => handleWristbandUpdate(workerId, payload),
         onAnchor: (anchorId, payload) => handleAnchorUpdate(anchorId, payload),
       });
     } else {

@@ -13,10 +13,15 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS workers (
     id TEXT PRIMARY KEY, name TEXT NOT NULL,
     zone TEXT DEFAULT 'Zone A', tunnel TEXT DEFAULT 'T1',
+    shift TEXT DEFAULT 'A',
     x REAL DEFAULT 0, y REAL DEFAULT 0, depth REAL DEFAULT 0,
     ch4 REAL DEFAULT 0, co REAL DEFAULT 0, o2 REAL DEFAULT 20.9,
     temp REAL DEFAULT 22, heart_rate INTEGER DEFAULT 72,
-    battery INTEGER DEFAULT 100, panic INTEGER DEFAULT 0,
+    battery INTEGER DEFAULT 100,                -- helmet battery (legacy)
+    wristband_battery INTEGER DEFAULT 100,  -- wristband battery
+    helmet_status TEXT DEFAULT 'offline',
+    wristband_status TEXT DEFAULT 'offline',
+    panic INTEGER DEFAULT 0,
     fall INTEGER DEFAULT 0, motion INTEGER DEFAULT 1,
     rssi INTEGER DEFAULT -80, risk REAL DEFAULT 0,
     status TEXT DEFAULT 'online', last_seen TEXT,
@@ -30,8 +35,36 @@ const SCHEMA = `
     panic INTEGER, fall INTEGER, rssi INTEGER, risk REAL, created_at TEXT
   );
   CREATE TABLE IF NOT EXISTS alerts (
-    id TEXT PRIMARY KEY, level TEXT NOT NULL, title TEXT NOT NULL,
-    desc TEXT, worker_id TEXT DEFAULT '', zone TEXT DEFAULT '', created_at TEXT
+    id TEXT PRIMARY KEY,
+    level TEXT NOT NULL,
+    title TEXT NOT NULL,
+    desc TEXT,
+    worker_id TEXT DEFAULT '',
+    zone TEXT DEFAULT '',
+    type TEXT DEFAULT '',
+    priority TEXT DEFAULT 'warning',
+    created_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS devices (
+    id TEXT PRIMARY KEY,
+    worker_id TEXT NOT NULL,
+    type TEXT NOT NULL, -- "helmet" | "wristband"
+    battery INTEGER DEFAULT 100,
+    last_seen TEXT,
+    status TEXT DEFAULT 'offline'
+  );
+  -- Sensor health / maintenance: track faulty sensors across time
+  CREATE TABLE IF NOT EXISTS sensor_faults (
+    id TEXT PRIMARY KEY,
+    worker_id TEXT NOT NULL,
+    sensor TEXT NOT NULL,              -- e.g. ch4, temp, telemetry
+    severity TEXT NOT NULL,           -- warning | critical
+    first_detected_at TEXT,
+    last_detected_at TEXT,
+    last_active_at TEXT,             -- last time we saw valid telemetry
+    repair_status TEXT DEFAULT 'required',  -- required | in_progress | resolved
+    notes TEXT DEFAULT '',
+    updated_at TEXT
   );
   CREATE TABLE IF NOT EXISTS anchors (
     id TEXT PRIMARY KEY, tunnel TEXT, x REAL, y REAL, depth REAL,
@@ -222,6 +255,15 @@ const db = {
     // Legacy DBs: add lat/lng if missing (no-op if already present)
     try { _sqlDb.run('ALTER TABLE workers ADD COLUMN lat REAL DEFAULT 0'); } catch (e) { /* exists */ }
     try { _sqlDb.run('ALTER TABLE workers ADD COLUMN lng REAL DEFAULT 0'); } catch (e) { /* exists */ }
+    // Backward compatibility for Smart Wristband + alert metadata
+    try { _sqlDb.run('ALTER TABLE workers ADD COLUMN wristband_battery INTEGER DEFAULT 100'); } catch (e) { /* exists */ }
+    try { _sqlDb.run('ALTER TABLE workers ADD COLUMN helmet_status TEXT DEFAULT \'offline\''); } catch (e) { /* exists */ }
+    try { _sqlDb.run('ALTER TABLE workers ADD COLUMN wristband_status TEXT DEFAULT \'offline\''); } catch (e) { /* exists */ }
+    try { _sqlDb.run('ALTER TABLE workers ADD COLUMN shift TEXT DEFAULT \'A\''); } catch (e) { /* exists */ }
+    try { _sqlDb.run('ALTER TABLE alerts ADD COLUMN type TEXT DEFAULT \'\''); } catch (e) { /* exists */ }
+    try { _sqlDb.run('ALTER TABLE alerts ADD COLUMN priority TEXT DEFAULT \'warning\''); } catch (e) { /* exists */ }
+    // Devices table is created with IF NOT EXISTS; only ensure schema doesn't crash on re-run.
+    try { _sqlDb.run(SCHEMA); } catch (e) { /* ignore */ }
     saveDB();
     _ready = true;
     console.log('[DB] ✅ Schema ready — SafeMine DB online');

@@ -64,6 +64,8 @@ const API = {
   getAlerts: (params) => apiFetch(`/alerts?${new URLSearchParams(params)}`),
   createAlert: (body) => apiFetch('/alerts', { method: 'POST', body: JSON.stringify(body) }),
   deleteAlert: (id) => apiFetch(`/alerts/${id}`, { method: 'DELETE' }),
+  getSensorFaults: (params) => apiFetch(`/sensor-faults?${new URLSearchParams(params || {})}`),
+  resolveSensorFault: (id, body) => apiFetch(`/sensor-faults/${id}/resolve`, { method: 'POST', body: JSON.stringify(body || {}) }),
   getAnchors: () => apiFetch('/anchors'),
   getIncidents: () => apiFetch('/incidents'),
   createIncident: (body) => apiFetch('/incidents', { method: 'POST', body: JSON.stringify(body) }),
@@ -82,6 +84,7 @@ const API = {
   deployDrone: (id, body) => apiFetch(`/drones/${id}/deploy`, { method: 'POST', body: JSON.stringify(body || {}) }),
   // Emergency actions
   sendSOS: (id) => apiFetch(`/sos/${id}`, { method: 'POST' }),
+  wristbandIngest: (body) => apiFetch('/wristband', { method: 'POST', body: JSON.stringify(body || {}) }),
   broadcast: (body) => apiFetch('/broadcast', { method: 'POST', body: JSON.stringify(body) }),
   simulateEvent: (body) => apiFetch('/simulate/event', { method: 'POST', body: JSON.stringify(body) }),
   // Risk analytics

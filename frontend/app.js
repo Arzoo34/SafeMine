@@ -10,6 +10,7 @@ let state = {
   settings: null,
   escalations: {},   // workerId → { stage, countdown, workerName, zone, intervalId }
   fusionAlerts: [],  // recent sensor fusion alerts
+  sensorFaults: [], // sensor_faults records for maintenance dashboard
 };
 
 /* ══ INIT ══════════════════════════════════════════════════ */
@@ -116,7 +117,13 @@ function wireWebSocket() {
     state.alerts.unshift({ ...a, time: 'Just now' });
     renderAlertFeed(); renderAlertsList(); updateAlertBadge();
     notifyWorker(a);
-    if (a.level === 'emergency') showEmergencyBanner(a);
+    if (a.level === 'emergency' || a.type === 'MANUAL_SOS' || a.priority === 'critical') showEmergencyBanner(a);
+
+    // Keep the maintenance dashboard up to date when sensor faults happen.
+    if (typeof a.title === 'string' && a.title.startsWith('SENSOR_FAILURE:')) {
+      const pageActive = document.getElementById('page-maintenance')?.classList.contains('active');
+      if (pageActive) loadSensorFaultsPage();
+    }
   });
   wsOn('ANCHOR_UPDATE', a => {
     const i = state.anchors.findIndex(x => x.id === a.id);
@@ -189,6 +196,16 @@ function updateKPIs(s) {
   setEl('kpi-critical', s.criticals ?? 0); setEl('kpi-risk', s.avgRisk ?? '0.0');
   setEl('alert-badge', s.activeAlerts ?? 0);
   setEl('critical-badge', (s.emergencies ?? 0) + (s.criticals ?? 0));
+
+  // Shift headcount widget (sidebar)
+  const hc = s.headcount;
+  if (hc) {
+    const name = document.getElementById('shift-name');
+    const time = document.getElementById('shift-time');
+    const label = hc.currentShift === 'B' ? 'Night Shift B' : 'Day Shift A';
+    if (name) name.textContent = `${label} · ${hc.currentShiftActive || 0} workers`;
+    if (time) time.textContent = hc.currentShiftRange || (hc.currentShift === 'B' ? '18:00 – 06:00' : '06:00 – 18:00');
+  }
 }
 
 function updateKPIFromState() {
@@ -246,7 +263,8 @@ function navigateTo(page) {
     analytics: 'Predictive AI', simulation: 'Emergency Simulator',
     drones: 'Drone Fleet', muster: 'Muster Report',
     geofence: 'Geofences', admin: 'Admin Settings',
-    admindash: '🛡 Admin Command Dashboard', optimization: '🧠 Optimization Engine'
+    admindash: '🛡 Admin Command Dashboard', optimization: '🧠 Optimization Engine',
+    maintenance: '🛠 Maintenance Dashboard'
   };
   setEl('page-title', titles[page] || page);
 
@@ -283,6 +301,7 @@ function navigateTo(page) {
   // Admin Dashboard + Optimization pages
   if (page === 'admindash') { if (typeof onAdminDashShow === 'function') onAdminDashShow(); }
   if (page === 'optimization') { if (typeof onOptimShow === 'function') onOptimShow(); }
+  if (page === 'maintenance') { loadSensorFaultsPage(); }
 }
 
 /* ══ DASHBOARD ═════════════════════════════════════════════ */
@@ -311,7 +330,7 @@ function renderWorkerTable() {
       <td style="color:${o2c};font-family:var(--font-mono)">${w.o2 || 20.9}%</td>
       <td style="color:${hrc};font-family:var(--font-mono)">${w.heart_rate || '—'}bpm</td>
       <td><div class="risk-bar"><div class="risk-bar-bg"><div class="risk-bar-fill" style="width:${pct}%;background:${rc}"></div></div><span style="color:${rc};font-weight:700;font-family:var(--font-mono);min-width:28px">${w.risk}</span></div></td>
-      <td><span class="status-tag ${w.status}">${w.status}</span></td>
+      <td><span class="status-tag ${w.status}">${workerStatusLabel(w)}</span></td>
       <td style="color:${bc};font-family:var(--font-mono)">${w.battery || '—'}%</td>
     </tr>`;
   }).join('');
@@ -853,16 +872,26 @@ function updateSurfaceMarkers() {
     }
     const lat = Number(w.lat);
     const lng = Number(w.lng);
-    const col = statusColor(w.status).replace('var(--danger)', '#ff2d55').replace('var(--warning)', '#ffcc00');
-    const dotColor = { 'emergency': '#ff2d55', 'critical': '#ff6b35', 'warning': '#ffcc00', 'online': '#00ff9d', 'stationary': '#00d4ff' }[w.status] || '#00ff9d';
-    const pulse = w.status === 'emergency' || w.status === 'critical' ? ' class="leaflet-pulse"' : '';
+    const dotColor = {
+      'emergency': '#ff2d55',
+      'critical': '#ff6b35',
+      'warning': '#ffcc00',
+      'offline': '#ff2d55',
+      'sensor_fault_warning': '#ffcc00',
+      'sensor_fault_critical': '#ff2d55',
+      'degraded_mode': '#ffcc00',
+      'online': '#00ff9d',
+      'stationary': '#00d4ff'
+    }[w.status] || '#00ff9d';
+    const pulse = w.status === 'emergency' || w.status === 'critical' || w.status === 'offline' || w.status === 'sensor_fault_critical'
+      ? ' class="leaflet-pulse"' : '';
     const icon = L.divIcon({
       html: `<div style="background:${dotColor};width:16px;height:16px;border-radius:50%;border:2px solid rgba(0,0,0,0.5);box-shadow:0 0 ${w.status === 'emergency' ? '12px 4px ' + dotColor : '6px ' + dotColor}"></div>`,
       iconSize: [16, 16], iconAnchor: [8, 8]
     });
     const marker = L.marker([lat, lng], { icon }).addTo(_leafletMap);
-    marker.bindPopup(`<b>${w.name}</b> (${w.id})<br>Zone: ${w.zone} · ${w.tunnel}<br>Status: <b style="color:${dotColor}">${w.status.toUpperCase()}</b><br>CH₄: ${(w.ch4 || 0).toFixed(2)}% · CO: ${w.co || 0}ppm<br>O₂: ${w.o2 || '—'}% · HR: ${w.heart_rate || '—'}bpm<br>Risk: ${w.risk}/10 · Battery: ${w.battery || '—'}%<br>Depth: ${w.depth || 0}m underground`);
-    if (w.status === 'emergency' || w.status === 'critical') marker.openPopup();
+    marker.bindPopup(`<b>${w.name}</b> (${w.id})<br>Zone: ${w.zone} · ${w.tunnel}<br>Status: <b style="color:${dotColor}">${workerStatusLabel(w).toUpperCase()}</b><br>CH₄: ${(w.ch4 || 0).toFixed(2)}% · CO: ${w.co || 0}ppm<br>O₂: ${w.o2 || '—'}% · HR: ${w.heart_rate || '—'}bpm<br>Risk: ${w.risk}/10 · Battery: ${w.battery || '—'}%<br>Depth: ${w.depth || 0}m underground`);
+    if (w.status === 'emergency' || w.status === 'critical' || w.status === 'offline' || w.status === 'sensor_fault_critical') marker.openPopup();
     _leafletMarkers[w.id] = marker;
   });
 }
@@ -893,6 +922,11 @@ function renderWorkerGrid(workers) {
     const rc = riskColor(w.risk);
     const bp = w.battery || 0;
     const bc = bp < 20 ? 'var(--danger)' : bp < 40 ? 'var(--warning)' : 'var(--safe)';
+    const hb = (w.helmet_status === 'online');
+    const wb = (w.wristband_status === 'online');
+    const helmDot = hb ? '🟢' : '🔴';
+    const wristDot = wb ? '🟢' : '🔴';
+    const wbatt = Number.isFinite(Number(w.wristband_battery)) ? Number(w.wristband_battery) : null;
     const c4c = (w.ch4 || 0) >= 1.0 ? 'var(--danger)' : (w.ch4 || 0) >= 0.5 ? 'var(--warning)' : 'var(--text-sec)';
     const coc = (w.co || 0) >= 50 ? 'var(--danger)' : (w.co || 0) >= 25 ? 'var(--warning)' : 'var(--text-sec)';
     const o2c = (w.o2 || 21) <= 19.5 ? 'var(--danger)' : 'var(--text-sec)';
@@ -901,10 +935,14 @@ function renderWorkerGrid(workers) {
       <div class="worker-header">
         <div>
           <div class="worker-id">${w.id} · ${w.protocol}</div>
-          <div class="worker-name">${w.name} ${w.panic ? '🆘' : ''}</div>
+          <div class="worker-name">${w.name} ${isSensorFaultStatus(w.status) ? '⚠' : ''} ${w.panic ? '🆘' : ''}</div>
+          <div class="worker-loc" style="margin-top:2px">🎩 Helmet ${helmDot} · ⌚ Wristband ${wristDot}${wbatt === null ? '' : ` · ⌚ ${wbatt}%`}</div>
           <div class="worker-loc">📍 ${w.zone} / ${w.tunnel} · ${w.depth || 0}m depth</div>
         </div>
-        <span class="status-tag ${w.status}">${w.status}</span>
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
+          <span class="status-tag ${w.status}">${workerStatusLabel(w)}</span>
+          <button class="btn-chip" style="font-size:10px" onclick="simulateWristbandSOS('${w.id}', event)">🆘 Wristband SOS</button>
+        </div>
       </div>
       <div class="worker-readings">
         <div class="reading-block"><div class="reading-label">CH₄</div><div class="reading-val" style="color:${c4c}">${(w.ch4 || 0).toFixed(2)}<span style="font-size:9px">%</span></div></div>
@@ -944,9 +982,10 @@ async function addWorker() {
   const zone = document.getElementById('new-worker-zone')?.value;
   const tunnel = document.getElementById('new-worker-tunnel')?.value;
   const protocol = document.getElementById('new-worker-protocol')?.value;
+  const shift = document.getElementById('new-worker-shift')?.value || 'A';
   if (!id || !name) { showToast('ID and Name required', true); return; }
-  if (state.backendOnline) await API.addWorker({ id, name, zone, tunnel, protocol });
-  state.workers.push({ id, name, zone, tunnel, protocol, x: 200, y: 100, depth: 50, ch4: 0, co: 5, o2: 20.9, temp: 22, heart_rate: 72, battery: 100, panic: 0, fall: 0, motion: 1, rssi: -75, risk: 0, status: 'online', last_seen: 'Just now' });
+  if (state.backendOnline) await API.addWorker({ id, name, zone, tunnel, protocol, shift });
+  state.workers.push({ id, name, zone, tunnel, protocol, shift, x: 200, y: 100, depth: 50, ch4: 0, co: 5, o2: 20.9, temp: 22, heart_rate: 72, battery: 100, wristband_battery: 100, helmet_status: 'offline', wristband_status: 'offline', panic: 0, fall: 0, motion: 1, rssi: -75, risk: 0, status: 'online', last_seen: 'Just now' });
   renderWorkerGrid(state.workers); renderWorkerTable(); updateKPIFromState();
   closeModal('modal-add-worker');
   showToast('Miner ' + id + ' registered');
@@ -984,7 +1023,8 @@ function clearAlerts() {
 
 function showEmergencyBanner(alert) {
   const el = document.getElementById('emergency-banner'); if (!el) return;
-  el.textContent = '🚨 ' + alert.title + ' — ' + (alert.desc || '');
+  const isManualSOS = alert?.type === 'MANUAL_SOS' || (typeof alert?.title === 'string' && alert.title.includes('MANUAL SOS'));
+  el.textContent = (isManualSOS ? '🆘 ' : '🚨 ') + alert.title + ' — ' + (alert.desc || '');
   el.style.display = 'block';
   setTimeout(() => { el.style.display = 'none'; }, 15000);
 }
@@ -1066,7 +1106,7 @@ function renderHealthList() {
     const hrc = w.heart_rate > 130 ? 'var(--danger)' : w.heart_rate > 110 ? 'var(--warning)' : 'var(--safe)';
     const o2c = (w.o2 || 21) <= 19.5 ? 'var(--danger)' : 'var(--text-sec)';
     return `<div class="health-row">
-      <span class="status-tag ${w.status}" style="width:80px;text-align:center">${w.status}</span>
+      <span class="status-tag ${w.status}" style="width:80px;text-align:center">${workerStatusLabel(w)}</span>
       <span class="health-name">${w.name} <span style="color:var(--text-muted);font-size:11px">${w.id}</span></span>
       <span class="health-hr" style="color:${hrc}">❤ ${w.heart_rate || '—'}bpm</span>
       <span class="health-stat" style="color:${o2c}">O₂:${w.o2 || '—'}%</span>
@@ -1349,7 +1389,27 @@ function riskColor(r) {
   return 'var(--safe)';
 }
 function statusColor(s) {
-  return { emergency: '#ff2d55', critical: '#ff6b35', warning: '#ffcc00', stationary: '#00d4ff', online: '#00ff9d', offline: '#3a5570' }[s] || '#3a5570';
+  return {
+    emergency: '#ff2d55',
+    critical: '#ff6b35',
+    warning: '#ffcc00',
+    stationary: '#00d4ff',
+    online: '#00ff9d',
+    offline: '#ff2d55',
+    sensor_fault_warning: '#ffcc00',
+    sensor_fault_critical: '#ff2d55',
+    degraded_mode: '#ffcc00',
+  }[s] || '#3a5570';
+}
+
+function isSensorFaultStatus(s) {
+  return s === 'sensor_fault_warning' || s === 'sensor_fault_critical';
+}
+
+function workerStatusLabel(w) {
+  if (!w) return '';
+  if (w.status === 'degraded_mode') return 'Tracking via Wristband';
+  return isSensorFaultStatus(w.status) ? 'Sensor Fault' : (w.status || '');
 }
 function alertIcon(l) { return { emergency: '🆘', critical: '🚨', warning: '⚠️', info: 'ℹ️' }[l] || '📢'; }
 function timeAgo(ts) {
@@ -1367,6 +1427,24 @@ function showToast(msg, error) {
   if (!t) { t = document.createElement('div'); t.id = 'toast'; document.body.appendChild(t); }
   t.className = 'toast' + (error ? ' error' : ''); t.textContent = msg; t.style.display = 'block';
   clearTimeout(t._t); t._t = setTimeout(() => t.style.display = 'none', 3000);
+}
+
+async function simulateWristbandSOS(workerId, e) {
+  if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+  const w = state.workers.find(x => x.id === workerId);
+  if (!w) return;
+  if (!state.backendOnline) { showToast('Backend offline — cannot send wristband SOS', true); return; }
+  const ok = confirm(`Trigger MANUAL SOS from wristband for ${w.name} (${w.id})?`);
+  if (!ok) return;
+  const res = await API.wristbandIngest({
+    worker_id: w.id,
+    battery: Number.isFinite(Number(w.wristband_battery)) ? Number(w.wristband_battery) : 100,
+    movement: !!w.motion,
+    sos: true,
+    signal: Number.isFinite(Number(w.rssi)) ? Number(w.rssi) : -80,
+  });
+  if (res?.ok) showToast('🆘 Wristband SOS sent for ' + w.id);
+  else showToast('❌ Wristband SOS failed', true);
 }
 function exportWorkersCSV() {
   const hdr = ['ID', 'Name', 'Zone', 'Tunnel', 'Depth', 'CH4%', 'COppm', 'O2%', 'TempC', 'HR', 'Battery%', 'Risk', 'Status', 'Protocol'];
@@ -1652,7 +1730,7 @@ async function loadMusterReport() {
       <td style="font-family:var(--font-mono)">${w.id}</td>
       <td><strong>${w.name}</strong></td>
       <td style="color:var(--accent)">${w.zone}</td>
-      <td><span class="status-tag ${w.status}">${w.status}</span></td>
+      <td><span class="status-tag ${w.status}">${workerStatusLabel(w)}</span></td>
       <td style="color:var(--text-muted);font-family:var(--font-mono)">${w.last_seen || '—'}</td>
     </tr>`).join('');
   }
@@ -1665,6 +1743,54 @@ function exportMusterPDF() {
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
   a.download = 'muster_' + new Date().toISOString().slice(0, 10) + '.csv';
   a.click(); showToast('Muster report exported ✓');
+}
+
+/* ══ MAINTENANCE ═══════════════════════════════════════════════ */
+async function loadSensorFaultsPage() {
+  const el = document.getElementById('sensor-faults-list');
+  if (!el) return;
+  if (!state.backendOnline) {
+    el.innerHTML = '<div style="color:var(--danger);padding:16px;text-align:center">Backend offline — no sensor health data.</div>';
+    return;
+  }
+  el.innerHTML = '<div style="color:var(--text-muted);padding:16px;text-align:center">Loading sensor faults…</div>';
+  const faults = await API.getSensorFaults({ unresolvedOnly: 'false', limit: 200 }) || [];
+  state.sensorFaults = Array.isArray(faults) ? faults : [];
+  renderSensorFaults();
+}
+
+function renderSensorFaults() {
+  const el = document.getElementById('sensor-faults-list'); if (!el) return;
+  if (!state.sensorFaults?.length) {
+    el.innerHTML = '<div style="color:var(--safe);padding:16px;text-align:center">✓ No recorded sensor faults</div>';
+    return;
+  }
+  el.innerHTML = state.sensorFaults.map(f => {
+    const lvl = f.severity || 'warning';
+    const isResolved = f.repair_status === 'resolved';
+    const sensorLabel = String(f.sensor || 'telemetry').toUpperCase();
+    const workerLabel = f.worker_name ? `${f.worker_name} (${f.worker_id})` : (f.worker_id || '—');
+    const lastTs = f.last_detected_at || f.first_detected_at || f.updated_at;
+    return `<div class="alert-item ${lvl}" style="align-items:center">
+      <span class="alert-icon">${lvl === 'critical' ? '🚨' : '⚠️'}</span>
+      <div style="flex:1">
+        <div class="alert-title">${sensorLabel} · ${workerLabel}</div>
+        <div class="alert-meta">
+          Repair: ${f.repair_status || 'required'} · First: ${timeAgo(f.first_detected_at)} · Last: ${timeAgo(lastTs)}
+        </div>
+      </div>
+      <button class="btn-chip" style="font-size:10px;margin-left:8px" ${isResolved ? 'disabled' : ''} onclick="resolveSensorFault('${f.id}')">
+        ${isResolved ? 'Resolved' : 'Mark Resolved'}
+      </button>
+    </div>`;
+  }).join('');
+}
+
+async function resolveSensorFault(id) {
+  const note = prompt('Optional maintenance note (e.g., "Replaced CH4 sensor, recalibrated").');
+  await API.resolveSensorFault(id, { notes: note || '' });
+  showToast('Sensor fault marked as resolved');
+  loadSensorFaultsPage();
 }
 
 /* ══ GEOFENCES ════════════════════════════════════════════════ */
@@ -1862,7 +1988,7 @@ function openWorkerDetail(workerId) {
       </div>
       <div class="form-group" style="margin:0">
         <label>Status</label>
-        <span class="status-tag ${w.status}">${w.status}</span>
+        <span class="status-tag ${w.status}">${workerStatusLabel(w)}</span>
       </div>
       <div class="form-group" style="margin:0">
         <label>Protocol</label>

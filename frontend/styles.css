@@ -778,7 +778,10 @@ body::after {
 .status-tag.warning    { background: rgba(var(--warning-rgb),0.10); color: var(--warning); border: 1px solid rgba(var(--warning-rgb),0.20); }
 .status-tag.critical   { background: rgba(255,112,67,0.10); color: var(--orange); border: 1px solid rgba(255,112,67,0.25); }
 .status-tag.emergency  { background: rgba(var(--danger-rgb),0.12); color: var(--danger); border: 1px solid rgba(var(--danger-rgb),0.30); animation: textBlink 1s ease infinite; }
-.status-tag.offline    { background: rgba(255,255,255,0.04); color: var(--text-muted); border: 1px solid var(--border); }
+.status-tag.offline    { background: rgba(var(--danger-rgb),0.12); color: var(--danger); border: 1px solid rgba(var(--danger-rgb),0.30); animation: textBlink 1s ease infinite; }
+.status-tag.sensor_fault_warning { background: rgba(var(--warning-rgb),0.10); color: var(--warning); border: 1px solid rgba(var(--warning-rgb),0.20); }
+.status-tag.sensor_fault_critical { background: rgba(var(--danger-rgb),0.12); color: var(--danger); border: 1px solid rgba(var(--danger-rgb),0.30); animation: textBlink 1s ease infinite; }
+.status-tag.degraded_mode { background: rgba(var(--warning-rgb),0.10); color: var(--warning); border: 1px solid rgba(var(--warning-rgb),0.20); }
 .status-tag.stationary { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(var(--accent-rgb),0.20); }
 
 /* ══════════════════════════════════════════════════════════
@@ -910,6 +913,10 @@ body::after {
 .worker-card.critical::before   { background: linear-gradient(90deg, var(--orange), transparent); }
 .worker-card.emergency::before  { background: linear-gradient(90deg, var(--danger), transparent); animation: dangerPulse 1s ease infinite; }
 .worker-card.stationary::before { background: linear-gradient(90deg, var(--accent), transparent); }
+.worker-card.offline::before    { background: linear-gradient(90deg, var(--danger), transparent); animation: dangerPulse 1s ease infinite; }
+.worker-card.degraded_mode::before { background: linear-gradient(90deg, var(--warning), transparent); }
+.worker-card.sensor_fault_warning::before { background: linear-gradient(90deg, var(--warning), transparent); }
+.worker-card.sensor_fault_critical::before { background: linear-gradient(90deg, var(--danger), transparent); animation: dangerPulse 1s ease infinite; }
 
 .worker-card:hover {
   border-color: rgba(var(--accent-rgb),0.25);

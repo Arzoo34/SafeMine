@@ -8,19 +8,19 @@
 const mqtt = require('mqtt');
 
 // ── Mine Worker Roster ────────────────────────────────────────
-const WORKERS = [
-  { id: 'MNR-001', name: 'James Owusu',    zone: 'Zone A', tunnel: 'T1', x: 170, y: 90,  depth: 30,  protocol: 'LoRaWAN' },
-  { id: 'MNR-002', name: 'Sarah Mensah',   zone: 'Zone B', tunnel: 'T2', x: 280, y: 160, depth: 55,  protocol: 'UWB'     },
-  { id: 'MNR-003', name: 'Kwame Asante',   zone: 'Zone C', tunnel: 'T3', x: 460, y: 210, depth: 75,  protocol: 'BLE'     },
-  { id: 'MNR-004', name: 'Amara Diallo',   zone: 'Zone A', tunnel: 'T1', x: 170, y: 130, depth: 35,  protocol: 'LoRaWAN' },
-  { id: 'MNR-005', name: 'Fatima Koné',    zone: 'Zone B', tunnel: 'T2', x: 350, y: 160, depth: 60,  protocol: 'UWB'     },
-  { id: 'MNR-006', name: 'Kofi Acheampong',zone: 'Zone A', tunnel: 'T4', x: 350, y: 310, depth: 90,  protocol: 'RFID'    },
-  { id: 'MNR-007', name: 'Aisha Kamara',   zone: 'Zone C', tunnel: 'T3', x: 530, y: 250, depth: 80,  protocol: 'LoRaWAN' },
-  { id: 'MNR-008', name: 'Chidi Okafor',   zone: 'Zone D', tunnel: 'T5', x: 680, y: 280, depth: 105, protocol: 'UWB'     },
-  { id: 'MNR-009', name: 'Nana Yaw Poku',  zone: 'Zone D', tunnel: 'T6', x: 750, y: 340, depth: 120, protocol: 'BLE'     },
-  { id: 'MNR-010', name: 'Makena Wanjiru', zone: 'Zone B', tunnel: 'T2', x: 230, y: 160, depth: 58,  protocol: 'LoRaWAN' },
-  { id: 'MNR-011', name: 'Emmanuel Adjei', zone: 'Zone E', tunnel: 'T6', x: 820, y: 380, depth: 125, protocol: 'UWB'     },
-  { id: 'MNR-012', name: 'Ishmael Mensah', zone: 'Zone F', tunnel: 'T4', x: 500, y: 310, depth: 95,  protocol: 'RFID'    },
+const WORKERS = [ 
+  { id: 'MNR-001', name: 'Rahul Sharma',    zone: 'Zone A', tunnel: 'T1', x: 170, y: 90,  depth: 30,  protocol: 'LoRaWAN' },
+  { id: 'MNR-002', name: 'Priya Verma',     zone: 'Zone B', tunnel: 'T2', x: 280, y: 160, depth: 55,  protocol: 'UWB'     },
+  { id: 'MNR-003', name: 'Amit Singh',      zone: 'Zone C', tunnel: 'T3', x: 460, y: 210, depth: 75,  protocol: 'BLE'     },
+  { id: 'MNR-004', name: 'Neha Gupta',      zone: 'Zone A', tunnel: 'T1', x: 170, y: 130, depth: 35,  protocol: 'LoRaWAN' },
+  { id: 'MNR-005', name: 'Fatima Khan',     zone: 'Zone B', tunnel: 'T2', x: 350, y: 160, depth: 60,  protocol: 'UWB'     },
+  { id: 'MNR-006', name: 'Vikram Patel',    zone: 'Zone A', tunnel: 'T4', x: 350, y: 310, depth: 90,  protocol: 'RFID'    },
+  { id: 'MNR-007', name: 'Aisha Sheikh',    zone: 'Zone C', tunnel: 'T3', x: 530, y: 250, depth: 80,  protocol: 'LoRaWAN' },
+  { id: 'MNR-008', name: 'Rohit Yadav',     zone: 'Zone D', tunnel: 'T5', x: 680, y: 280, depth: 105, protocol: 'UWB'     },
+  { id: 'MNR-009', name: 'Karan Mehta',     zone: 'Zone D', tunnel: 'T6', x: 750, y: 340, depth: 120, protocol: 'BLE'     },
+  { id: 'MNR-010', name: 'Sneha Iyer',      zone: 'Zone B', tunnel: 'T2', x: 230, y: 160, depth: 58,  protocol: 'LoRaWAN' },
+  { id: 'MNR-011', name: 'Arjun Reddy',     zone: 'Zone E', tunnel: 'T6', x: 820, y: 380, depth: 125, protocol: 'UWB'     },
+  { id: 'MNR-012', name: 'Imran Ali',       zone: 'Zone F', tunnel: 'T4', x: 500, y: 310, depth: 95,  protocol: 'RFID'    },
 ];
 
 // ── Worker live state ─────────────────────────────────────────

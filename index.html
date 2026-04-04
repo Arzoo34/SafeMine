@@ -111,6 +111,9 @@
       <a class="nav-item" data-page="admin">
         <span class="nav-icon">⚙️</span><span class="nav-label">Admin Settings</span>
       </a>
+      <a class="nav-item" data-page="maintenance">
+        <span class="nav-icon">🛠</span><span class="nav-label">Maintenance</span>
+      </a>
       <div class="nav-section-label">COMMAND</div>
       <a class="nav-item" data-page="admindash">
         <span class="nav-icon">🛡</span><span class="nav-label">Admin Dashboard</span>
@@ -820,6 +823,21 @@
       </div>
     </section>
 
+    <!-- ═══════════ MAINTENANCE ═══════════ -->
+    <section class="page" id="page-maintenance">
+      <div class="dash-grid">
+        <div class="dash-card wide">
+          <div class="card-header">
+            <h3>🛠 Sensor Health & Maintenance</h3>
+            <div class="card-actions">
+              <button class="btn-chip active" onclick="loadSensorFaultsPage()">↺ Refresh</button>
+            </div>
+          </div>
+          <div class="alerts-list" id="sensor-faults-list" style="min-height:140px"></div>
+        </div>
+      </div>
+    </section>
+
   </main><!-- end main -->
 
   <!-- Add Geofence Modal -->
@@ -903,6 +921,12 @@
               <option>UWB</option>
               <option>BLE</option>
               <option>RFID</option>
+            </select>
+          </div>
+          <div class="form-group"><label>Shift</label>
+            <select id="new-worker-shift">
+              <option value="A">Shift A</option>
+              <option value="B">Shift B</option>
             </select>
           </div>
         </div>
