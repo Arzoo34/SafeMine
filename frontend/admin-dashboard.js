@@ -77,14 +77,16 @@ function renderAdminDash(d) {
 
   // Gas readings
   if (d.gas) {
-    _setTxt('adm-gas-ch4', (d.gas.peakCH4 ?? 0).toFixed(3) + '%');
-    _setTxt('adm-gas-co',  (d.gas.peakCO ?? 0) + ' ppm');
+    const pfg = d.gas.peakFlammableGas != null && d.gas.peakFlammableGas !== undefined
+      ? d.gas.peakFlammableGas
+      : ((d.gas.peakCH4 || 0) + (d.gas.peakCO || 0));
+    _setTxt('adm-gas-ch4', Number(pfg).toFixed(1) + ' ppm');
+    _setTxt('adm-gas-co', `${(d.gas.peakCH4 ?? 0).toFixed(2)}% / ${d.gas.peakCO ?? 0}`);
     _setTxt('adm-gas-o2',  (d.gas.minO2  ?? 21).toFixed(1) + '%');
-    // Color-code CH4
     const ch4el = document.getElementById('adm-gas-ch4');
-    if (ch4el) ch4el.style.color = d.gas.peakCH4 >= 1.0 ? '#ff2d55' : d.gas.peakCH4 >= 0.5 ? '#ffcc00' : '#ff6b35';
+    if (ch4el) ch4el.style.color = pfg > 200 ? '#ff2d55' : pfg > 100 ? '#ffcc00' : '#00ff9d';
     const o2el = document.getElementById('adm-gas-o2');
-    if (o2el) o2el.style.color = d.gas.minO2 < 19.5 ? '#ff2d55' : d.gas.minO2 < 20 ? '#ffcc00' : '#00d4ff';
+    if (o2el) o2el.style.color = d.gas.minO2 < 17 ? '#ff2d55' : d.gas.minO2 < 19 ? '#ffcc00' : '#00d4ff';
   }
 
   // Zone bars
@@ -144,8 +146,8 @@ function renderAdmWorkers(workers) {
         <div style="font-size:0.62rem;color:var(--text-sec)">${w.zone} · ${w.tunnel}</div>
       </div>
       <div>
-        <div style="font-size:0.6rem;color:var(--text-sec)">CH₄ ${(w.ch4||0).toFixed(2)}%</div>
-        <div style="font-size:0.6rem;color:var(--text-sec)">CO ${w.co||0}ppm</div>
+        <div style="font-size:0.6rem;color:var(--text-sec)">🔥 ${((w.flammableGas != null ? w.flammableGas : (w.flammable_gas != null ? w.flammable_gas : ((w.ch4||0)+(w.co||0))))).toFixed(1)} ppm</div>
+        <div style="font-size:0.6rem;color:var(--text-sec)">🫁 O₂ ${(w.o2 != null ? Number(w.o2).toFixed(1) : '—')}%</div>
       </div>
       <div class="adm-risk-pill" style="background:${col}22;color:${col};border:1px solid ${col}44">
         ${(w.risk||0).toFixed(1)}
@@ -455,15 +457,19 @@ function renderOptimizationPage(data) {
   // Ventilation Table
   const ventEl = document.getElementById('optim-vent-body');
   if (ventEl && data.ventilation) {
-    ventEl.innerHTML = data.ventilation.map(v => `
+    ventEl.innerHTML = data.ventilation.map(v => {
+      const fg = v.fg != null ? v.fg : ((v.ch4 || 0) + (v.co || 0));
+      return `
       <tr>
         <td style="font-family:monospace;font-size:0.68rem">${v.zone}</td>
+        <td style="color:${fg > 200 ? 'var(--danger)' : fg > 100 ? 'var(--warning)' : 'var(--success)'};font-family:monospace">${fg.toFixed(1)}</td>
         <td style="color:${v.ch4 >= 1.0 ? 'var(--danger)' : v.ch4 >= 0.5 ? 'var(--warning)' : 'var(--success)'}; font-family:monospace">${v.ch4.toFixed(2)}</td>
         <td style="color:${v.co >= 50 ? 'var(--danger)' : v.co >= 25 ? 'var(--warning)' : 'var(--success)'};font-family:monospace">${v.co}</td>
-        <td style="color:${v.o2 < 19.5 ? 'var(--danger)' : v.o2 < 20 ? 'var(--warning)' : 'var(--success)'};font-family:monospace">${v.o2.toFixed(1)}</td>
+        <td style="color:${v.o2 < 17 ? 'var(--danger)' : v.o2 < 19 ? 'var(--warning)' : 'var(--success)'};font-family:monospace">${v.o2.toFixed(1)}</td>
         <td style="font-family:monospace;color:var(--accent)">${v.fanSpeedPct}%</td>
         <td><span class="vent-action-badge ${v.action}">${v.action.replace(/_/g,' ')}</span></td>
-      </tr>`).join('');
+      </tr>`;
+    }).join('');
   }
 
   // Fatigue

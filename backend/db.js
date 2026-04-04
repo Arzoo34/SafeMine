@@ -15,7 +15,7 @@ const SCHEMA = `
     zone TEXT DEFAULT 'Zone A', tunnel TEXT DEFAULT 'T1',
     shift TEXT DEFAULT 'A',
     x REAL DEFAULT 0, y REAL DEFAULT 0, depth REAL DEFAULT 0,
-    ch4 REAL DEFAULT 0, co REAL DEFAULT 0, o2 REAL DEFAULT 20.9,
+    ch4 REAL DEFAULT 0, co REAL DEFAULT 0, flammable_gas REAL DEFAULT 0, o2 REAL DEFAULT 20.9,
     temp REAL DEFAULT 22, heart_rate INTEGER DEFAULT 72,
     battery INTEGER DEFAULT 100,                -- helmet battery (legacy)
     wristband_battery INTEGER DEFAULT 100,  -- wristband battery
@@ -30,7 +30,7 @@ const SCHEMA = `
   );
   CREATE TABLE IF NOT EXISTS telemetry (
     id TEXT PRIMARY KEY, worker_id TEXT, zone TEXT, tunnel TEXT,
-    x REAL, y REAL, depth REAL, ch4 REAL, co REAL, o2 REAL,
+    x REAL, y REAL, depth REAL, ch4 REAL, co REAL, flammable_gas REAL, o2 REAL,
     temp REAL, heart_rate INTEGER, battery INTEGER,
     panic INTEGER, fall INTEGER, rssi INTEGER, risk REAL, created_at TEXT
   );
@@ -120,6 +120,15 @@ const SCHEMA = `
     battery INTEGER,
     feed TEXT,
     lastInspection TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    name TEXT DEFAULT '',
+    role TEXT DEFAULT 'operator',
+    created_at TEXT
   );
 `;
 
@@ -260,10 +269,22 @@ const db = {
     try { _sqlDb.run('ALTER TABLE workers ADD COLUMN helmet_status TEXT DEFAULT \'offline\''); } catch (e) { /* exists */ }
     try { _sqlDb.run('ALTER TABLE workers ADD COLUMN wristband_status TEXT DEFAULT \'offline\''); } catch (e) { /* exists */ }
     try { _sqlDb.run('ALTER TABLE workers ADD COLUMN shift TEXT DEFAULT \'A\''); } catch (e) { /* exists */ }
+    try { _sqlDb.run('ALTER TABLE workers ADD COLUMN flammable_gas REAL DEFAULT 0'); } catch (e) { /* exists */ }
+    try { _sqlDb.run('ALTER TABLE telemetry ADD COLUMN flammable_gas REAL DEFAULT 0'); } catch (e) { /* exists */ }
     try { _sqlDb.run('ALTER TABLE alerts ADD COLUMN type TEXT DEFAULT \'\''); } catch (e) { /* exists */ }
     try { _sqlDb.run('ALTER TABLE alerts ADD COLUMN priority TEXT DEFAULT \'warning\''); } catch (e) { /* exists */ }
     // Devices table is created with IF NOT EXISTS; only ensure schema doesn't crash on re-run.
     try { _sqlDb.run(SCHEMA); } catch (e) { /* ignore */ }
+    try {
+      _sqlDb.run(`CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        name TEXT DEFAULT '',
+        role TEXT DEFAULT 'operator',
+        created_at TEXT
+      )`);
+    } catch (e) { /* exists */ }
     saveDB();
     _ready = true;
     console.log('[DB] ✅ Schema ready — SafeMine DB online');

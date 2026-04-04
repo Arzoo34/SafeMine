@@ -258,9 +258,9 @@ Do not claim to execute actions in the mine; you advise and explain the software
 
 ${ctx}`;
 
-    const res = await fetch('/api/chat', {
+    const res = await fetch(window.SafeMineFetch.url('/chat'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: window.SafeMineFetch.jsonHeaders(),
       body: JSON.stringify({ systemContext, messages }),
     });
     const data = await res.json().catch(() => ({}));

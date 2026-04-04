@@ -40,11 +40,42 @@ const _backendOrigin = resolveLocalBackendOrigin();
 const API_BASE = _isLocalDev ? `${_backendOrigin}/api` : '/api';
 const WS_BASE = _isLocalDev ? originToWs(_backendOrigin) : `wss://${window.location.host}`;
 
+/** Supabase session persisted by login.html / signup.html (for AUTH_ENABLED + Supabase). */
+const SAFEMINE_SESSION_KEY = 'safemine_supabase_session';
+
+function getAuthHeaders() {
+  try {
+    const raw = localStorage.getItem(SAFEMINE_SESSION_KEY);
+    if (!raw) return {};
+    const o = JSON.parse(raw);
+    if (!o || !o.access_token) return {};
+    const exp = Number(o.expires_at);
+    if (exp && Date.now() / 1000 > exp - 30) return {};
+    return { Authorization: `Bearer ${o.access_token}` };
+  } catch {
+    return {};
+  }
+}
+
+function hasValidSupabaseSession() {
+  try {
+    const raw = localStorage.getItem(SAFEMINE_SESSION_KEY);
+    if (!raw) return false;
+    const o = JSON.parse(raw);
+    if (!o || !o.access_token) return false;
+    const exp = Number(o.expires_at);
+    if (!exp) return true;
+    return Date.now() / 1000 < exp - 60;
+  } catch {
+    return false;
+  }
+}
+
 // ── HTTP helpers ──────────────────────────────────────────────
 async function apiFetch(path, opts = {}) {
   try {
     const res = await fetch(`${API_BASE}${path}`, {
-      headers: { 'Content-Type': 'application/json', ...opts.headers },
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders(), ...opts.headers },
       ...opts
     });
     if (!res.ok) throw new Error(`${res.status}`);
@@ -96,6 +127,7 @@ const API = {
   getNearestRefuge: (id) => apiFetch(`/refuges/nearest/${id}`),
   // Ping node
   pingWorker: (id) => apiFetch(`/workers/${id}/ping`, { method: 'POST' }),
+  authPublicConfig: () => apiFetch('/auth/public-config'),
 };
 
 // ── WebSocket ─────────────────────────────────────────────────
@@ -137,5 +169,27 @@ function wsConnect() {
 function wsOn(type, handler) { WS_HANDLERS[type] = handler; }
 
 window.API = API;
+window.__SAFEMINE_API_BASE__ = API_BASE;
+window.SafeMineAuth = {
+  SESSION_KEY: SAFEMINE_SESSION_KEY,
+  getAuthHeaders,
+  hasValidSupabaseSession,
+  clearSession() {
+    try {
+      localStorage.removeItem(SAFEMINE_SESSION_KEY);
+    } catch (e) { /* ignore */ }
+  },
+};
+
+/** Same API base + Bearer token as API.* (for raw fetch in app.js / admin-dashboard.js). */
+window.SafeMineFetch = {
+  url(path) {
+    const p = path.startsWith('/') ? path : '/' + path;
+    return API_BASE + p;
+  },
+  jsonHeaders(extra) {
+    return { 'Content-Type': 'application/json', ...getAuthHeaders(), ...(extra || {}) };
+  },
+};
 window.wsConnect = wsConnect;
 window.wsOn = wsOn;

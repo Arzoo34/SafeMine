@@ -159,16 +159,21 @@ function startDummyEngine({
   onHelmet,
   onWristband,
   onAnchor,
+  /** Worker IDs to skip (e.g. MNR-001 fed by real ESP32 HTTP telemetry) */
+  skipWorkerIds = [],
 } = {}) {
   if (typeof onHelmet !== 'function') throw new Error('startDummyEngine: onHelmet callback is required');
   if (typeof onAnchor !== 'function') throw new Error('startDummyEngine: onAnchor callback is required');
 
+  const skip = new Set((skipWorkerIds || []).filter(Boolean));
   const state = createInitialWorkerState();
   const spikeController = makeSpikeController();
 
   function tickWorkers() {
     // Update each worker and call the server's ingest pipeline
     WORKERS.forEach(w => {
+      if (skip.has(w.id)) return;
+
       const s = state[w.id];
 
       if (w.zone === 'Zone C') {
@@ -181,6 +186,8 @@ function startDummyEngine({
         spikeController.maybeInjectPanicOnSpike(s);
       }
 
+      const ch4Val = +s.ch4.toFixed(3);
+      const coVal = +s.co.toFixed(1);
       const payload = {
         name: w.name,
         zone: w.zone,
@@ -188,8 +195,9 @@ function startDummyEngine({
         x: +s.x.toFixed(1),
         y: +s.y.toFixed(1),
         depth: w.depth,
-        ch4: +s.ch4.toFixed(3),
-        co: +s.co.toFixed(1),
+        ch4: ch4Val,
+        co: coVal,
+        flammableGas: +(ch4Val + coVal).toFixed(2),
         o2: +s.o2.toFixed(2),
         temp: +s.temp.toFixed(1),
         heart_rate: s.heart_rate,
@@ -205,7 +213,7 @@ function startDummyEngine({
       onHelmet(w.id, payload);
 
       // Wristband is a minimal, independent fallback.
-      if (typeof onWristband === 'function') {
+      if (typeof onWristband === 'function' && !skip.has(w.id)) {
         onWristband(w.id, {
           battery: Math.max(5, Math.min(100, Math.round(s.battery))),
           movement: !!s.motion,
@@ -239,6 +247,9 @@ function startDummyEngine({
   setInterval(tickWorkers, intervalMs);
   setInterval(tickAnchors, anchorsIntervalMs);
 
+  if (skip.size) {
+    console.log(`[DummyEngine] Skipping simulated telemetry for: ${[...skip].join(', ')} (hardware / HTTP)`);
+  }
   console.log(`[DummyEngine] Running: workers every ${intervalMs}ms, anchors every ${anchorsIntervalMs}ms`);
 }
 

@@ -166,13 +166,16 @@ async function seed() {
   // Add lat/lng columns to workers table if not present
   try { sqlDb.run(`ALTER TABLE workers ADD COLUMN lat REAL DEFAULT 0`); } catch (e) { }
   try { sqlDb.run(`ALTER TABLE workers ADD COLUMN lng REAL DEFAULT 0`); } catch (e) { }
+  try { sqlDb.run(`ALTER TABLE workers ADD COLUMN flammable_gas REAL DEFAULT 0`); } catch (e) { }
+  try { sqlDb.run(`ALTER TABLE telemetry ADD COLUMN flammable_gas REAL DEFAULT 0`); } catch (e) { }
 
   // Workers
   for (const w of workers) {
+    const fg = (w[7] || 0) + (w[8] || 0);
     run(`INSERT OR REPLACE INTO workers
       (id,name,zone,tunnel,x,y,depth,ch4,co,o2,temp,heart_rate,battery,
-       panic,fall,motion,rssi,risk,status,last_seen,protocol,lat,lng)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, w);
+       panic,fall,motion,rssi,risk,status,last_seen,protocol,lat,lng,flammable_gas)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [...w, fg]);
   }
   console.log(`[Seed] ✅ ${workers.length} miners inserted`);
 

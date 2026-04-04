@@ -13,10 +13,38 @@ let state = {
   sensorFaults: [], // sensor_faults records for maintenance dashboard
 };
 
+/* ══ AUTH (Supabase session + API Bearer) ═══════════════════ */
+async function ensureSupabaseGateOrProceed() {
+  try {
+    if (!window.API || !window.API.authPublicConfig) return;
+    const cfg = await API.authPublicConfig();
+    if (!cfg || !cfg.authGateEnabled || !cfg.supabaseConfigured) return;
+    if (window.SafeMineAuth && window.SafeMineAuth.hasValidSupabaseSession()) return;
+    window.location.href = 'login.html';
+  } catch (e) {
+    /* backend offline — allow dashboard to load and show banner */
+  }
+}
+
+function updateAuthChrome() {
+  const signin = document.getElementById('auth-signin-link');
+  const signout = document.getElementById('auth-signout-btn');
+  if (!signin && !signout) return;
+  const has = window.SafeMineAuth && window.SafeMineAuth.hasValidSupabaseSession();
+  if (signin) signin.hidden = !!has;
+  if (signout) signout.hidden = !has;
+}
+
 /* ══ INIT ══════════════════════════════════════════════════ */
 document.addEventListener('DOMContentLoaded', async () => {
+  await ensureSupabaseGateOrProceed();
   initClock(); initNav(); wsConnect(); wireWebSocket();
   requestNotifyPermission();
+  document.getElementById('auth-signout-btn')?.addEventListener('click', () => {
+    window.SafeMineAuth?.clearSession();
+    window.location.href = 'login.html';
+  });
+  updateAuthChrome();
   await loadAllData();
   await loadAdminSettings();
   initDashboard(); initWorkerGrid(); initAlertsList();
@@ -63,6 +91,28 @@ function notifyWorker(alert) {
   } catch (e) { }
 }
 
+/** Combined flammable index (CH₄ + CO); tolerates legacy rows without `flammableGas`. */
+function effectiveFlammableGas(w) {
+  if (w == null) return 0;
+  const fg = w.flammableGas ?? w.flammable_gas;
+  if (fg != null && Number.isFinite(Number(fg))) return Number(fg);
+  return (Number(w.ch4) || 0) + (Number(w.co) || 0);
+}
+
+function flammableGasColor(fg) {
+  if (fg > 200) return 'var(--danger)';
+  if (fg > 100) return 'var(--warning)';
+  return 'var(--safe)';
+}
+
+function o2LevelColor(o2) {
+  const v = Number(o2);
+  const x = Number.isFinite(v) ? v : 21;
+  if (x < 17) return 'var(--danger)';
+  if (x < 19) return 'var(--warning)';
+  return 'var(--safe)';
+}
+
 /* ══ DATA ══════════════════════════════════════════════════ */
 async function loadAllData() {
   const health = await API.health();
@@ -73,7 +123,10 @@ async function loadAllData() {
       API.getWorkers(), API.getAlerts({ limit: 50 }),
       API.getAnchors(), API.getIncidents(), API.getStats()
     ]);
-    state.workers = workers || [];
+    state.workers = (workers || []).map(w => ({
+      ...w,
+      flammableGas: w.flammableGas ?? w.flammable_gas ?? ((Number(w.ch4) || 0) + (Number(w.co) || 0)),
+    }));
     // Enrich alerts with zone from worker data (no demo fallback)
     state.alerts = (alerts || []).map(a => {
       if (!a.zone && a.worker_id) {
@@ -102,10 +155,19 @@ async function loadAllData() {
 
 /* ══ WEBSOCKET ═════════════════════════════════════════════ */
 function wireWebSocket() {
-  wsOn('SNAPSHOT', p => { if (p.workers?.length) { state.workers = p.workers; refreshUI(); } });
+  wsOn('SNAPSHOT', p => {
+    if (!p.workers?.length) return;
+    state.workers = p.workers.map(w => ({
+      ...w,
+      flammableGas: w.flammableGas ?? w.flammable_gas ?? ((Number(w.ch4) || 0) + (Number(w.co) || 0)),
+    }));
+    refreshUI();
+  });
   wsOn('WORKER_UPDATE', w => {
-    const i = state.workers.findIndex(x => x.id === w.id);
-    if (i >= 0) state.workers[i] = { ...state.workers[i], ...w }; else state.workers.push(w);
+    const merged = { ...w };
+    if (merged.flammableGas == null && merged.flammable_gas != null) merged.flammableGas = merged.flammable_gas;
+    const i = state.workers.findIndex(x => x.id === merged.id);
+    if (i >= 0) state.workers[i] = { ...state.workers[i], ...merged }; else state.workers.push(merged);
     refreshUI();
   });
   wsOn('NEW_ALERT', a => {
@@ -213,10 +275,10 @@ function updateKPIFromState() {
   const em = state.workers.filter(w => w.status === 'emergency').length;
   const cr = state.workers.filter(w => w.status === 'critical').length;
   const avg = n ? (state.workers.reduce((a, w) => a + w.risk, 0) / n).toFixed(1) : 0;
-  const ch4 = state.workers.reduce((a, w) => Math.max(a, w.ch4 || 0), 0);
-  const pw = state.workers.find(w => w.ch4 === ch4);
+  const fgPeak = state.workers.reduce((a, w) => Math.max(a, effectiveFlammableGas(w)), 0);
+  const pw = state.workers.find(w => effectiveFlammableGas(w) === fgPeak);
   setEl('kpi-total', n); setEl('kpi-emergency', em); setEl('kpi-critical', cr);
-  setEl('kpi-risk', avg); setEl('kpi-ch4', ch4.toFixed(2));
+  setEl('kpi-risk', avg); setEl('kpi-ch4', `${fgPeak.toFixed(1)} ppm`);
   setEl('kpi-ch4-zone', pw?.zone || '—');
   setEl('kpi-lora', state.backendOnline ? 'LIVE' : 'OFF');
   setEl('kpi-anchors', state.anchors.filter(a => a.status === 'online').length + ' anchors');
@@ -316,18 +378,17 @@ function renderWorkerTable() {
   tbody.innerHTML = state.workers.map(w => {
     const rc = riskColor(w.risk);
     const pct = (w.risk / 10 * 100).toFixed(0);
-    const c4c = (w.ch4 || 0) >= 1.0 ? 'var(--danger)' : (w.ch4 || 0) >= 0.5 ? 'var(--warning)' : 'var(--text-sec)';
-    const coc = (w.co || 0) >= 50 ? 'var(--danger)' : (w.co || 0) >= 25 ? 'var(--warning)' : 'var(--text-sec)';
-    const o2c = (w.o2 || 21) <= 19.5 ? 'var(--danger)' : 'var(--text-sec)';
+    const fg = effectiveFlammableGas(w);
+    const fgc = flammableGasColor(fg);
+    const o2c = o2LevelColor(w.o2);
     const hrc = (w.heart_rate || 72) > 120 ? 'var(--warning)' : 'var(--text-sec)';
     const bc = w.battery < 20 ? 'var(--danger)' : w.battery < 40 ? 'var(--warning)' : 'var(--text-sec)';
     return `<tr>
       <td><span style="font-family:var(--font-mono)">${w.id}</span></td>
       <td><strong>${w.name}</strong></td>
       <td><span style="color:var(--accent)">${w.zone}</span>/<span style="color:var(--text-muted)">${w.tunnel}</span></td>
-      <td style="color:${c4c};font-family:var(--font-mono)">${(w.ch4 || 0).toFixed(2)}%</td>
-      <td style="color:${coc};font-family:var(--font-mono)">${w.co || 0}ppm</td>
-      <td style="color:${o2c};font-family:var(--font-mono)">${w.o2 || 20.9}%</td>
+      <td style="color:${fgc};font-family:var(--font-mono)">${fg.toFixed(1)} ppm</td>
+      <td style="color:${o2c};font-family:var(--font-mono)">${(w.o2 != null ? Number(w.o2).toFixed(1) : '—')}%</td>
       <td style="color:${hrc};font-family:var(--font-mono)">${w.heart_rate || '—'}bpm</td>
       <td><div class="risk-bar"><div class="risk-bar-bg"><div class="risk-bar-fill" style="width:${pct}%;background:${rc}"></div></div><span style="color:${rc};font-weight:700;font-family:var(--font-mono);min-width:28px">${w.risk}</span></div></td>
       <td><span class="status-tag ${w.status}">${workerStatusLabel(w)}</span></td>
@@ -374,7 +435,7 @@ function renderAgenticBanner() {
   const banner = document.getElementById('agentic-banner'); if (!banner) return;
   const items = [];
   const em = state.workers.filter(w => w.status === 'emergency');
-  const hch4 = state.workers.filter(w => (w.ch4 || 0) >= 1.0);
+  const hfg = state.workers.filter(w => effectiveFlammableGas(w) > 200);
   const stat = state.workers.filter(w => w.motion === 0);
   if (em.length) items.push(`<div class="agentic-alert"><div class="agentic-alert-icon">🚨</div><div>
     <div class="agentic-alert-title">EMERGENCY — ${em.map(w => w.name).join(', ')}</div>
@@ -382,9 +443,9 @@ function renderAgenticBanner() {
     <span class="agentic-alert-action" onclick="openEvacuationModal()">→ Order Evacuation</span>
     <span class="agentic-alert-action" style="margin-left:8px" onclick="navigateTo('map')">→ Find Location</span>
   </div></div>`);
-  if (hch4.length) items.push(`<div class="agentic-alert"><div class="agentic-alert-icon">💨</div><div>
-    <div class="agentic-alert-title" style="color:var(--warning)">METHANE CRITICAL — ${hch4.map(w => w.zone).filter((v, i, a) => a.indexOf(v) === i).join(', ')}</div>
-    <div class="agentic-alert-desc">${hch4.map(w => w.id + ': ' + (w.ch4 || 0).toFixed(2) + '%').join(' · ')} — Explosive threshold exceeded!</div>
+  if (hfg.length) items.push(`<div class="agentic-alert"><div class="agentic-alert-icon">🔥</div><div>
+    <div class="agentic-alert-title" style="color:var(--warning)">HIGH FLAMMABLE GAS — ${hfg.map(w => w.zone).filter((v, i, a) => a.indexOf(v) === i).join(', ')}</div>
+    <div class="agentic-alert-desc">${hfg.map(w => w.id + ': ' + effectiveFlammableGas(w).toFixed(1) + ' ppm').join(' · ')} — Critical ventilation threshold!</div>
     <span class="agentic-alert-action" style="color:var(--warning)" onclick="navigateTo('gas')">→ Gas Monitor</span>
   </div></div>`);
   if (stat.length && !em.length) items.push(`<div class="agentic-alert" style="border-color:rgba(0,212,255,0.25)"><div class="agentic-alert-icon">🛑</div><div>
@@ -401,19 +462,17 @@ function buildGasTrendChart(hours) {
   if (state.charts.gasTrend) { state.charts.gasTrend.destroy(); }
   (async () => {
     let labels = [];
-    let ch4 = [];
-    let co = [];
+    let fgSeries = [];
     let o2 = [];
 
     if (state.backendOnline) {
       try {
-        const res = await fetch(`/api/analytics/gas-trend?hours=${hours}`);
+        const res = await fetch(window.SafeMineFetch.url(`/analytics/gas-trend?hours=${hours}`), { headers: window.SafeMineFetch.jsonHeaders() });
         if (res.ok) {
           const rows = await res.json();
           if (Array.isArray(rows) && rows.length) {
             labels = rows.map(r => new Date(r.created_at).toLocaleTimeString('en', { hour: '2-digit', minute: '2-digit', hour12: false }));
-            ch4 = rows.map(r => (r.maxCh4 ?? r.avgCh4 ?? 0));
-            co = rows.map(r => (r.avgCo ?? 0));
+            fgSeries = rows.map(r => (r.maxFg ?? r.avgFg ?? ((r.maxCh4 ?? r.avgCh4 ?? 0) + (r.avgCo ?? 0))));
             o2 = rows.map(r => (r.minO2 ?? 20.9));
           }
         }
@@ -427,8 +486,7 @@ function buildGasTrendChart(hours) {
       type: 'line',
       data: {
         labels, datasets: [
-          { label: 'CH₄ (%)', data: ch4, borderColor: '#ff6b35', backgroundColor: 'rgba(255,107,53,0.1)', tension: .4, pointRadius: 0, fill: true },
-          { label: 'CO (ppm)', data: co, borderColor: '#ffcc00', backgroundColor: 'rgba(255,204,0,0.08)', tension: .4, pointRadius: 0, fill: true },
+          { label: 'Flammable index (ppm)', data: fgSeries, borderColor: '#ff6b35', backgroundColor: 'rgba(255,107,53,0.1)', tension: .4, pointRadius: 0, fill: true },
           { label: 'O₂ (%)', data: o2, borderColor: '#00d4ff', backgroundColor: 'rgba(0,212,255,0.07)', tension: .4, pointRadius: 0, fill: true },
         ]
       },
@@ -701,9 +759,10 @@ function drawMap() {
   // ── Gas cloud overlay
   if (state.mapMode === 'gas') {
     state.workers.forEach(w => {
-      if (!(w.ch4 > 0)) return;
+      const fg = effectiveFlammableGas(w);
+      if (!(fg > 0)) return;
       const wx = w.x * sX, wy = w.y * sY;
-      const intensity = Math.min(1, w.ch4 / 1.5);
+      const intensity = Math.min(1, fg / 200);
       const r = 70 * intensity * Math.min(sX, sY) + 25;
       const grad = ctx.createRadialGradient(wx, wy, 0, wx, wy, r);
       grad.addColorStop(0, `rgba(255,107,53,${0.45 * intensity})`);
@@ -741,7 +800,7 @@ function drawMap() {
     ctx.fillText(w.id.replace('MNR-', ''), wx, wy - r - 4 * sY);
 
     // Warning icons
-    if ((w.ch4 || 0) >= 1.0) {
+    if (effectiveFlammableGas(w) > 100) {
       ctx.font = `${Math.max(10, 11 * Math.min(sX, sY))}px sans-serif`;
       ctx.fillText('⚠', wx + r + 6, wy + 4 * sY);
     }
@@ -890,7 +949,7 @@ function updateSurfaceMarkers() {
       iconSize: [16, 16], iconAnchor: [8, 8]
     });
     const marker = L.marker([lat, lng], { icon }).addTo(_leafletMap);
-    marker.bindPopup(`<b>${w.name}</b> (${w.id})<br>Zone: ${w.zone} · ${w.tunnel}<br>Status: <b style="color:${dotColor}">${workerStatusLabel(w).toUpperCase()}</b><br>CH₄: ${(w.ch4 || 0).toFixed(2)}% · CO: ${w.co || 0}ppm<br>O₂: ${w.o2 || '—'}% · HR: ${w.heart_rate || '—'}bpm<br>Risk: ${w.risk}/10 · Battery: ${w.battery || '—'}%<br>Depth: ${w.depth || 0}m underground`);
+    marker.bindPopup(`<b>${w.name}</b> (${w.id})<br>Zone: ${w.zone} · ${w.tunnel}<br>Status: <b style="color:${dotColor}">${workerStatusLabel(w).toUpperCase()}</b><br>🔥 Flammable: ${effectiveFlammableGas(w).toFixed(1)} ppm<br>🫁 O₂: ${w.o2 != null ? Number(w.o2).toFixed(1) : '—'}% · HR: ${w.heart_rate || '—'}bpm<br>Risk: ${w.risk}/10 · Battery: ${w.battery || '—'}%<br>Depth: ${w.depth || 0}m underground`);
     if (w.status === 'emergency' || w.status === 'critical' || w.status === 'offline' || w.status === 'sensor_fault_critical') marker.openPopup();
     _leafletMarkers[w.id] = marker;
   });
@@ -927,9 +986,9 @@ function renderWorkerGrid(workers) {
     const helmDot = hb ? '🟢' : '🔴';
     const wristDot = wb ? '🟢' : '🔴';
     const wbatt = Number.isFinite(Number(w.wristband_battery)) ? Number(w.wristband_battery) : null;
-    const c4c = (w.ch4 || 0) >= 1.0 ? 'var(--danger)' : (w.ch4 || 0) >= 0.5 ? 'var(--warning)' : 'var(--text-sec)';
-    const coc = (w.co || 0) >= 50 ? 'var(--danger)' : (w.co || 0) >= 25 ? 'var(--warning)' : 'var(--text-sec)';
-    const o2c = (w.o2 || 21) <= 19.5 ? 'var(--danger)' : 'var(--text-sec)';
+    const fg = effectiveFlammableGas(w);
+    const fgc = flammableGasColor(fg);
+    const o2c = o2LevelColor(w.o2);
     const hrc = (w.heart_rate || 72) > 120 ? 'var(--warning)' : 'var(--text-sec)';
     return `<div class="worker-card ${w.status}" data-id="${w.id}" onclick="openWorkerDetail('${w.id}')" style="cursor:pointer">
       <div class="worker-header">
@@ -945,9 +1004,8 @@ function renderWorkerGrid(workers) {
         </div>
       </div>
       <div class="worker-readings">
-        <div class="reading-block"><div class="reading-label">CH₄</div><div class="reading-val" style="color:${c4c}">${(w.ch4 || 0).toFixed(2)}<span style="font-size:9px">%</span></div></div>
-        <div class="reading-block"><div class="reading-label">CO</div><div class="reading-val" style="color:${coc}">${w.co || 0}<span style="font-size:9px">ppm</span></div></div>
-        <div class="reading-block"><div class="reading-label">O₂</div><div class="reading-val" style="color:${o2c}">${w.o2 || '—'}<span style="font-size:9px">%</span></div></div>
+        <div class="reading-block"><div class="reading-label">🔥 Flammable</div><div class="reading-val" style="color:${fgc}">${fg.toFixed(1)}<span style="font-size:9px">ppm</span></div></div>
+        <div class="reading-block"><div class="reading-label">🫁 O₂</div><div class="reading-val" style="color:${o2c}">${w.o2 != null ? Number(w.o2).toFixed(1) : '—'}<span style="font-size:9px">%</span></div></div>
         <div class="reading-block"><div class="reading-label">Temp</div><div class="reading-val" style="color:${(w.temp || 22) > 35 ? 'var(--warning)' : 'var(--text-sec)'}">${w.temp || '—'}<span style="font-size:9px">°C</span></div></div>
       </div>
       <div class="worker-readings">
@@ -985,7 +1043,7 @@ async function addWorker() {
   const shift = document.getElementById('new-worker-shift')?.value || 'A';
   if (!id || !name) { showToast('ID and Name required', true); return; }
   if (state.backendOnline) await API.addWorker({ id, name, zone, tunnel, protocol, shift });
-  state.workers.push({ id, name, zone, tunnel, protocol, shift, x: 200, y: 100, depth: 50, ch4: 0, co: 5, o2: 20.9, temp: 22, heart_rate: 72, battery: 100, wristband_battery: 100, helmet_status: 'offline', wristband_status: 'offline', panic: 0, fall: 0, motion: 1, rssi: -75, risk: 0, status: 'online', last_seen: 'Just now' });
+  state.workers.push({ id, name, zone, tunnel, protocol, shift, x: 200, y: 100, depth: 50, ch4: 0, co: 5, flammableGas: 5, o2: 20.9, temp: 22, heart_rate: 72, battery: 100, wristband_battery: 100, helmet_status: 'offline', wristband_status: 'offline', panic: 0, fall: 0, motion: 1, rssi: -75, risk: 0, status: 'online', last_seen: 'Just now' });
   renderWorkerGrid(state.workers); renderWorkerTable(); updateKPIFromState();
   closeModal('modal-add-worker');
   showToast('Miner ' + id + ' registered');
@@ -1035,20 +1093,23 @@ function initGasPage() { updateGasCards(); }
 function updateGasCards() {
   const peak = k => state.workers.reduce((a, w) => Math.max(a, w[k] || 0), 0);
   const minO2 = state.workers.reduce((a, w) => Math.min(a, w.o2 || 21), 21);
+  const fgPeak = state.workers.reduce((a, w) => Math.max(a, effectiveFlammableGas(w)), 0);
 
-  const ch4 = peak('ch4'); setEl('gas-ch4-val', ch4.toFixed(2));
+  setEl('gas-ch4-val', fgPeak.toFixed(1));
   const cb = document.getElementById('gas-ch4-bar');
-  if (cb) { cb.style.width = Math.min(100, ch4 / 2 * 100) + '%'; cb.style.background = ch4 >= 1.0 ? 'var(--danger)' : ch4 >= 0.5 ? 'var(--warning)' : 'var(--safe)'; }
+  if (cb) {
+    cb.style.width = Math.min(100, fgPeak / 250 * 100) + '%';
+    cb.style.background = flammableGasColor(fgPeak);
+  }
   const cc = document.getElementById('gas-ch4');
-  if (cc) cc.className = 'gas-card ' + (ch4 >= 1.0 ? 'danger' : ch4 >= 0.5 ? 'warn' : '');
-
-  const co = peak('co'); setEl('gas-co-val', co.toFixed(0));
-  const cob = document.getElementById('gas-co-bar');
-  if (cob) { cob.style.width = Math.min(100, co / 100 * 100) + '%'; cob.style.background = co >= 50 ? 'var(--danger)' : co >= 25 ? 'var(--warning)' : 'var(--safe)'; }
+  if (cc) cc.className = 'gas-card ' + (fgPeak > 200 ? 'danger' : fgPeak > 100 ? 'warn' : '');
 
   setEl('gas-o2-val', minO2.toFixed(1));
   const ob = document.getElementById('gas-o2-bar');
-  if (ob) { ob.style.width = (minO2 / 21 * 100).toFixed(0) + '%'; ob.style.background = minO2 <= 19.5 ? 'var(--danger)' : 'var(--accent)'; }
+  if (ob) {
+    ob.style.width = (minO2 / 21 * 100).toFixed(0) + '%';
+    ob.style.background = o2LevelColor(minO2);
+  }
 
   const tmp = peak('temp'); setEl('gas-temp-val', tmp.toFixed(0));
   const tb = document.getElementById('gas-temp-bar');
@@ -1063,13 +1124,15 @@ function initGasCharts() {
   const zCtx = document.getElementById('gasZoneChart')?.getContext('2d');
   if (zCtx && !state.charts.gasZone) {
     const zones = {};
-    state.workers.forEach(w => { if (!zones[w.zone]) zones[w.zone] = { ch4: 0, co: 0 }; zones[w.zone].ch4 = Math.max(zones[w.zone].ch4, w.ch4 || 0); zones[w.zone].co = Math.max(zones[w.zone].co, w.co || 0); });
+    state.workers.forEach(w => {
+      if (!zones[w.zone]) zones[w.zone] = { fg: 0 };
+      zones[w.zone].fg = Math.max(zones[w.zone].fg, effectiveFlammableGas(w));
+    });
     const zl = Object.keys(zones);
     state.charts.gasZone = new Chart(zCtx, {
       type: 'bar', data: {
         labels: zl, datasets: [
-          { label: 'Peak CH₄ (%)', data: zl.map(z => zones[z].ch4.toFixed(3)), backgroundColor: 'rgba(255,107,53,0.7)', borderRadius: 4 },
-          { label: 'Peak CO (÷100)', data: zl.map(z => (zones[z].co / 100).toFixed(2)), backgroundColor: 'rgba(255,204,0,0.6)', borderRadius: 4 },
+          { label: 'Peak flammable index (ppm)', data: zl.map(z => zones[z].fg.toFixed(1)), backgroundColor: 'rgba(255,107,53,0.7)', borderRadius: 4 },
         ]
       }, options: {
         responsive: true, maintainAspectRatio: false,
@@ -1085,13 +1148,16 @@ function initGasCharts() {
       type: 'bar', indexAxis: 'y', data: {
         labels: state.workers.map(w => w.id.replace('MNR', '')),
         datasets: [{
-          label: 'CH₄ (%)', data: state.workers.map(w => w.ch4 || 0),
-          backgroundColor: state.workers.map(w => (w.ch4 || 0) >= 1.0 ? 'rgba(255,45,85,0.8)' : (w.ch4 || 0) >= 0.5 ? 'rgba(255,107,53,0.8)' : 'rgba(0,212,255,0.4)'), borderRadius: 3
+          label: 'Flammable (ppm)', data: state.workers.map(w => effectiveFlammableGas(w)),
+          backgroundColor: state.workers.map(w => {
+            const fg = effectiveFlammableGas(w);
+            return fg > 200 ? 'rgba(255,45,85,0.8)' : fg > 100 ? 'rgba(255,107,53,0.8)' : 'rgba(0,212,255,0.4)';
+          }), borderRadius: 3
         }]
       },
       options: {
         responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } },
-        scales: { x: { title: { display: true, text: 'CH₄ (%)' }, ticks: { color: '#3d5a72' }, grid: { color: 'rgba(255,255,255,0.03)' } }, y: { ticks: { color: '#3d5a72' } } }
+        scales: { x: { title: { display: true, text: 'Flammable index (ppm)' }, ticks: { color: '#3d5a72' }, grid: { color: 'rgba(255,255,255,0.03)' } }, y: { ticks: { color: '#3d5a72' } } }
       }
     });
   }
@@ -1104,12 +1170,14 @@ function renderHealthList() {
   const el = document.getElementById('health-list'); if (!el) return;
   el.innerHTML = state.workers.map(w => {
     const hrc = w.heart_rate > 130 ? 'var(--danger)' : w.heart_rate > 110 ? 'var(--warning)' : 'var(--safe)';
-    const o2c = (w.o2 || 21) <= 19.5 ? 'var(--danger)' : 'var(--text-sec)';
+    const o2c = o2LevelColor(w.o2);
+    const fgc = flammableGasColor(effectiveFlammableGas(w));
     return `<div class="health-row">
       <span class="status-tag ${w.status}" style="width:80px;text-align:center">${workerStatusLabel(w)}</span>
       <span class="health-name">${w.name} <span style="color:var(--text-muted);font-size:11px">${w.id}</span></span>
       <span class="health-hr" style="color:${hrc}">❤ ${w.heart_rate || '—'}bpm</span>
-      <span class="health-stat" style="color:${o2c}">O₂:${w.o2 || '—'}%</span>
+      <span class="health-stat" style="color:${fgc}">🔥${effectiveFlammableGas(w).toFixed(0)}ppm</span>
+      <span class="health-stat" style="color:${o2c}">🫁O₂:${w.o2 != null ? Number(w.o2).toFixed(1) : '—'}%</span>
       <span class="health-stat">T:${w.temp || '—'}°C</span>
       <span class="health-stat">🔋${w.battery || '—'}%</span>
       <span class="health-stat" style="color:var(--text-muted)">${w.zone}</span>
@@ -1260,7 +1328,7 @@ function updatePacketLog() {
   const picks = [...state.workers].sort(() => Math.random() - .5).slice(0, 3);
   picks.forEach(w => {
     const div = document.createElement('div');
-    div.textContent = `[${now}] ${w.id} → CH4:${(w.ch4 || 0).toFixed(3)}% CO:${w.co || 0}ppm O2:${w.o2 || '--'}% HR:${w.heart_rate || '--'}bpm [${w.protocol}]`;
+    div.textContent = `[${now}] ${w.id} → FG:${effectiveFlammableGas(w).toFixed(1)}ppm O2:${w.o2 != null ? Number(w.o2).toFixed(1) : '--'}% HR:${w.heart_rate || '--'}bpm [${w.protocol}]`;
     log.insertBefore(div, log.firstChild);
   });
   while (log.children.length > 60) log.removeChild(log.lastChild);
@@ -1313,25 +1381,24 @@ async function sendAIMessage() {
 
   const em = state.workers.filter(w => w.status === 'emergency').map(w => w.id).join(',') || 'none';
   const cr = state.workers.filter(w => w.status === 'critical').map(w => w.id + '(Risk:' + w.risk + ')').join(',') || 'none';
-  const ch4 = state.workers.reduce((a, w) => Math.max(a, w.ch4 || 0), 0).toFixed(2);
-  const co = state.workers.reduce((a, w) => Math.max(a, w.co || 0), 0);
+  const fgPeak = state.workers.reduce((a, w) => Math.max(a, effectiveFlammableGas(w)), 0).toFixed(1);
   const o2 = state.workers.reduce((a, w) => Math.min(a, w.o2 || 21), 21).toFixed(1);
   const avg = state.workers.length ? (state.workers.reduce((a, w) => a + w.risk, 0) / state.workers.length).toFixed(1) : '0.0';
-  const workerSummary = state.workers.map(w => `${w.id}(${w.name},${w.zone},CH4:${(w.ch4 || 0).toFixed(2)}%,CO:${w.co || 0}ppm,O2:${w.o2 || 20.9}%,HR:${w.heart_rate || 72}bpm,Risk:${w.risk},Status:${w.status})`).join(' | ');
+  const workerSummary = state.workers.map(w => `${w.id}(${w.name},${w.zone},FG:${effectiveFlammableGas(w).toFixed(1)}ppm,O2:${w.o2 != null ? Number(w.o2).toFixed(1) : '—'}%,HR:${w.heart_rate || 72}bpm,Risk:${w.risk},Status:${w.status})`).join(' | ');
 
   const mineName = state.settings?.mineName || 'the mine site';
   const systemContext = `You are SafeMine AI, underground mine safety expert for ${mineName}.
 LIVE DATA: ${state.workers.length} miners underground. Emergencies: ${em}. Criticals: ${cr}.
-Peak CH4: ${ch4}% (explosive >1%). Peak CO: ${co}ppm (toxic >50ppm). Min O2: ${o2}% (danger <19.5%).
+Peak flammable gas index: ${fgPeak} ppm (critical >200). Min O2: ${o2}% (critical <17%).
 Avg Risk: ${avg}/10. Backend: ${state.backendOnline ? 'LIVE' : 'OFFLINE'}.
 Worker details: ${workerSummary}
 Give short, practical safety advice. Use bullet points for lists. Always be specific about which miner or zone.`;
 
   try {
     // Route through backend /api/chat proxy (uses Groq, avoids CORS)
-    const res = await fetch('/api/chat', {
+    const res = await fetch(window.SafeMineFetch.url('/chat'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: window.SafeMineFetch.jsonHeaders(),
       body: JSON.stringify({
         systemContext,
         messages: [...state.aiHistory.slice(-10), { role: 'user', content: msg }]
@@ -1447,8 +1514,8 @@ async function simulateWristbandSOS(workerId, e) {
   else showToast('❌ Wristband SOS failed', true);
 }
 function exportWorkersCSV() {
-  const hdr = ['ID', 'Name', 'Zone', 'Tunnel', 'Depth', 'CH4%', 'COppm', 'O2%', 'TempC', 'HR', 'Battery%', 'Risk', 'Status', 'Protocol'];
-  const rows = state.workers.map(w => [w.id, w.name, w.zone, w.tunnel, w.depth, w.ch4, w.co, w.o2, w.temp, w.heart_rate, w.battery, w.risk, w.status, w.protocol].join(','));
+  const hdr = ['ID', 'Name', 'Zone', 'Tunnel', 'Depth', 'Flammable_ppm', 'O2%', 'CH4%', 'COppm', 'TempC', 'HR', 'Battery%', 'Risk', 'Status', 'Protocol'];
+  const rows = state.workers.map(w => [w.id, w.name, w.zone, w.tunnel, w.depth, effectiveFlammableGas(w).toFixed(2), w.o2, w.ch4, w.co, w.temp, w.heart_rate, w.battery, w.risk, w.status, w.protocol].join(','));
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([[hdr.join(','), ...rows].join('\n')], { type: 'text/csv' }));
   a.download = 'mineguard_' + new Date().toISOString().slice(0, 10) + '.csv'; a.click();
@@ -1470,14 +1537,14 @@ function toggleTheme() {
 async function loadRiskForecast() {
   let forecast;
   if (state.backendOnline) {
-    const data = await fetch('/api/analytics/risk-forecast').then(r => r.json()).catch(() => null);
+    const data = await fetch(window.SafeMineFetch.url('/analytics/risk-forecast'), { headers: window.SafeMineFetch.jsonHeaders() }).then(r => r.json()).catch(() => null);
     forecast = data?.forecast;
   }
   if (!forecast) {
     // Compute locally from state
     forecast = state.workers.map(w => ({
       id: w.id, name: w.name, zone: w.zone, currentRisk: w.risk,
-      ch4Trend: w.ch4 > 0.8 ? 'rising' : w.ch4 > 0.4 ? 'stable' : 'safe',
+      ch4Trend: effectiveFlammableGas(w) > 100 ? 'rising' : effectiveFlammableGas(w) > 50 ? 'stable' : 'safe',
       prediction: w.risk >= 6 ? 'CRITICAL in <15min' : w.risk >= 4 ? 'WARNING likely' : 'STABLE',
       fatigueScore: Math.min(10, ((w.heart_rate || 72) - 60) / 8 + w.risk * 0.3).toFixed(1)
     }));
@@ -1682,7 +1749,7 @@ async function deployDrone(id) {
 async function loadMusterReport() {
   let report;
   if (state.backendOnline) {
-    report = await fetch('/api/muster').then(r => r.json()).catch(() => null);
+    report = await fetch(window.SafeMineFetch.url('/muster'), { headers: window.SafeMineFetch.jsonHeaders() }).then(r => r.json()).catch(() => null);
   }
   if (!report) return;
   // KPI row
@@ -1997,9 +2064,8 @@ function openWorkerDetail(workerId) {
     </div>
     <div style="margin-top:14px;padding:12px;background:var(--bg-card);border:1px solid var(--border);border-radius:8px">
       <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;text-align:center">
-        ${[['CH₄', (w.ch4 || 0).toFixed(2) + '%', (w.ch4 || 0) >= 1.0 ? 'var(--danger)' : (w.ch4 || 0) >= 0.5 ? 'var(--warning)' : 'var(--safe)'],
-    ['CO', (w.co || 0) + 'ppm', (w.co || 0) >= 50 ? 'var(--danger)' : (w.co || 0) >= 25 ? 'var(--warning)' : 'var(--safe)'],
-    ['O₂', (w.o2 || 20.9) + '%', (w.o2 || 20.9) < 19.5 ? 'var(--danger)' : 'var(--safe)'],
+        ${[['🔥 Flammable', effectiveFlammableGas(w).toFixed(1) + ' ppm', flammableGasColor(effectiveFlammableGas(w))],
+    ['🫁 O₂', (w.o2 != null ? Number(w.o2).toFixed(1) : '—') + '%', o2LevelColor(w.o2)],
     ['Temp', (w.temp || 22) + '°C', (w.temp || 22) > 35 ? 'var(--warning)' : 'var(--text-sec)'],
     ['Heart Rate', (w.heart_rate || 72) + ' bpm', (w.heart_rate || 72) > 120 ? 'var(--warning)' : 'var(--safe)'],
     ['Risk Score', w.risk + '/10', rc],
@@ -2087,7 +2153,7 @@ async function cancelEscalationUI(workerId) {
   delete state.escalations[workerId];
   renderEscalationPanel();
   if (state.backendOnline) {
-    try { await fetch('/api/workers/' + workerId + '/escalate/cancel', { method: 'POST' }); } catch (e) {}
+    try { await fetch(window.SafeMineFetch.url('/workers/' + workerId + '/escalate/cancel'), { method: 'POST', headers: window.SafeMineFetch.jsonHeaders() }); } catch (e) {}
   }
   showToast('✓ Escalation cancelled for ' + workerId);
 }
@@ -2157,9 +2223,9 @@ async function sendAIChat(userMsg) {
   }
 
   try {
-    const res = await fetch('/api/chat', {
+    const res = await fetch(window.SafeMineFetch.url('/chat'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: window.SafeMineFetch.jsonHeaders(),
       body: JSON.stringify({ messages: state.aiHistory })
     });
     const data = await res.json();

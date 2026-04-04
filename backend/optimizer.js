@@ -14,18 +14,19 @@
 function calcOptimizedRisk(w) {
   let score = 0;
 
-  // Gas hazards (exponential scaling near explosive limits)
   const ch4 = w.ch4 || 0;
   const co  = w.co  || 0;
+  const fg = (w.flammableGas != null && w.flammableGas !== undefined)
+    ? Number(w.flammableGas)
+    : ((w.flammable_gas != null && w.flammable_gas !== undefined)
+      ? Number(w.flammable_gas)
+      : ch4 + co);
   const o2  = w.o2  || 20.9;
   const tmp = w.temp || 22;
   const hr  = w.heart_rate || 72;
 
-  // CH4: exponential penalty near 1% (explosive limit)
-  if (ch4 > 0)   score += Math.min(4.0, Math.exp(ch4 * 2.5) * 0.4);
-  // CO: log-based penalty (small amounts still matter)
-  if (co > 0)    score += Math.min(3.0, Math.log1p(co) * 0.55);
-  // O2: inverse — falling below 19.5% is critical
+  // Combined flammable index (CH₄ + CO); backward compatible when column missing
+  if (fg > 0) score += Math.min(4.0, Math.log1p(fg) * 0.72);
   if (o2 < 20.9) score += Math.min(3.0, Math.exp((20.9 - o2) * 1.2) * 0.3);
   // Temp: linear above 32°C
   if (tmp > 32)  score += Math.min(1.5, (tmp - 32) * 0.15);
@@ -40,8 +41,7 @@ function calcOptimizedRisk(w) {
 
   // Compound hazard bonus (sensor fusion — multiple dangers simultaneously)
   let compoundCount = 0;
-  if (ch4 > 0.4) compoundCount++;
-  if (co  > 20)  compoundCount++;
+  if (fg > 50) compoundCount++;
   if (o2  < 19.8) compoundCount++;
   if (tmp > 35)  compoundCount++;
   if (compoundCount >= 2) score += compoundCount * 0.8; // compound penalty
@@ -201,22 +201,29 @@ function optimizeVentilation(workers, threshold) {
   const zoneGas = {};
 
   workers.forEach(w => {
-    if (!zoneGas[w.zone]) zoneGas[w.zone] = { ch4: 0, co: 0, o2: 21, workers: 0, zone: w.zone };
+    if (!zoneGas[w.zone]) zoneGas[w.zone] = { ch4: 0, co: 0, fg: 0, o2: 21, workers: 0, zone: w.zone };
     zoneGas[w.zone].ch4 = Math.max(zoneGas[w.zone].ch4, w.ch4 || 0);
     zoneGas[w.zone].co  = Math.max(zoneGas[w.zone].co,  w.co  || 0);
+    const ef = (w.flammableGas != null && w.flammableGas !== undefined)
+      ? Number(w.flammableGas)
+      : ((w.flammable_gas != null && w.flammable_gas !== undefined)
+        ? Number(w.flammable_gas)
+        : (w.ch4 || 0) + (w.co || 0));
+    zoneGas[w.zone].fg = Math.max(zoneGas[w.zone].fg, ef);
     zoneGas[w.zone].o2  = Math.min(zoneGas[w.zone].o2,  w.o2  || 21);
     zoneGas[w.zone].workers++;
   });
 
   // Priority score for ventilation need
   const zones = Object.values(zoneGas).map(z => {
-    const priority = (z.ch4 / 1.0) * 50      // % of explosive limit
-                   + (z.co  / 50)  * 30      // % of toxic limit
-                   + (Math.max(0, 19.5 - z.o2) / 2.5) * 20; // O2 deficit
+    const priority = (z.fg / 200) * 55
+                   + (z.ch4 / 1.0) * 15
+                   + (z.co  / 50)  * 15
+                   + (Math.max(0, 19.5 - z.o2) / 2.5) * 15;
     return {
       zone: z.zone,
       priority: parseFloat(priority.toFixed(1)),
-      ch4: z.ch4, co: z.co, o2: z.o2, workers: z.workers,
+      ch4: z.ch4, co: z.co, fg: z.fg, o2: z.o2, workers: z.workers,
       action: priority > 60 ? 'EMERGENCY_BOOST'
             : priority > 30 ? 'INCREASE_FLOW'
             : priority > 10 ? 'MONITOR'
@@ -362,7 +369,7 @@ function runFullOptimization(workers, geofences) {
     ...ventilation.filter(v => v.action !== 'NORMAL').map(v => ({
       type: 'VENTILATION', urgency: v.priority > 60 ? 'IMMEDIATE' : v.priority > 30 ? 'HIGH' : 'MEDIUM',
       message: `${v.action} in ${v.zone}`,
-      detail: `Set fan to ${v.fanSpeedPct}% — CH₄:${v.ch4.toFixed(2)}% CO:${v.co}ppm O₂:${v.o2.toFixed(1)}%`,
+      detail: `Set fan to ${v.fanSpeedPct}% — FG:${(v.fg ?? 0).toFixed(1)} CH₄:${v.ch4.toFixed(2)}% CO:${v.co}ppm O₂:${v.o2.toFixed(1)}%`,
     })),
     ...fatigue.filter(f => f.recommendation !== 'NOMINAL').map(f => ({
       type: 'FATIGUE', urgency: f.fatigueScore >= 8 ? 'IMMEDIATE' : 'HIGH',
