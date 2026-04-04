@@ -213,11 +213,21 @@ function updateKPIFromState() {
   const em = state.workers.filter(w => w.status === 'emergency').length;
   const cr = state.workers.filter(w => w.status === 'critical').length;
   const avg = n ? (state.workers.reduce((a, w) => a + w.risk, 0) / n).toFixed(1) : 0;
-  const ch4 = state.workers.reduce((a, w) => Math.max(a, w.ch4 || 0), 0);
-  const pw = state.workers.find(w => w.ch4 === ch4);
+  // Flammable Gas KPI: use gas_raw (ESP32 ADC), fallback to estimated (ch4*10000)
+  const peakGasRaw = state.workers.reduce((a, w) => {
+    const val = w.gas_raw != null ? w.gas_raw : (w.ch4 != null ? Math.round(w.ch4 * 10000) : 0);
+    return Math.max(a, val);
+  }, 0);
+  const pw = state.workers.reduce((best, w) => {
+    const val = w.gas_raw != null ? w.gas_raw : (w.ch4 != null ? Math.round(w.ch4 * 10000) : 0);
+    return val > (best?.val || 0) ? { w, val } : best;
+  }, null);
   setEl('kpi-total', n); setEl('kpi-emergency', em); setEl('kpi-critical', cr);
-  setEl('kpi-risk', avg); setEl('kpi-ch4', ch4.toFixed(2));
-  setEl('kpi-ch4-zone', pw?.zone || '—');
+  setEl('kpi-risk', avg);
+  setEl('kpi-ch4', peakGasRaw);
+  const gasUnitEl = document.getElementById('kpi-gas-unit');
+  if (gasUnitEl) gasUnitEl.textContent = ' ADC';
+  setEl('kpi-ch4-zone', pw?.w?.zone || '—');
   setEl('kpi-lora', state.backendOnline ? 'LIVE' : 'OFF');
   setEl('kpi-anchors', state.anchors.filter(a => a.status === 'online').length + ' anchors');
   setEl('kpi-all-safe', (em + cr) === 0 ? 'ALL TRACKED' : (em + cr) + ' AT RISK');
@@ -316,18 +326,24 @@ function renderWorkerTable() {
   tbody.innerHTML = state.workers.map(w => {
     const rc = riskColor(w.risk);
     const pct = (w.risk / 10 * 100).toFixed(0);
-    const c4c = (w.ch4 || 0) >= 1.0 ? 'var(--danger)' : (w.ch4 || 0) >= 0.5 ? 'var(--warning)' : 'var(--text-sec)';
-    const coc = (w.co || 0) >= 50 ? 'var(--danger)' : (w.co || 0) >= 25 ? 'var(--warning)' : 'var(--text-sec)';
+    // Flammable Gas: use gas_raw (ESP32 MQ2 ADC, 0-4095). ADC threshold: warn>=1200, crit>=2000
+    const rawGas = w.gas_raw ?? null;
+    const gasDisp = rawGas !== null ? rawGas : (w.ch4 != null ? (w.ch4 * 10000).toFixed(0) + '<small style="font-size:9px"> est</small>' : '—');
+    const gasc = rawGas !== null
+      ? (rawGas >= 2000 ? 'var(--danger)' : rawGas >= 1200 ? 'var(--warning)' : 'var(--text-sec)')
+      : (w.ch4 != null ? ((w.ch4 >= 1.0 ? 'var(--danger)' : w.ch4 >= 0.5 ? 'var(--warning)' : 'var(--text-sec)')) : 'var(--text-sec)');
     const o2c = (w.o2 || 21) <= 19.5 ? 'var(--danger)' : 'var(--text-sec)';
     const hrc = (w.heart_rate || 72) > 120 ? 'var(--warning)' : 'var(--text-sec)';
     const bc = w.battery < 20 ? 'var(--danger)' : w.battery < 40 ? 'var(--warning)' : 'var(--text-sec)';
+    const presDisp = w.pressure != null ? w.pressure.toFixed(1) + ' hPa' : '—';
+    const presc = w.pressure != null && w.pressure < 900 ? 'var(--danger)' : 'var(--text-sec)';
     return `<tr>
       <td><span style="font-family:var(--font-mono)">${w.id}</span></td>
       <td><strong>${w.name}</strong></td>
       <td><span style="color:var(--accent)">${w.zone}</span>/<span style="color:var(--text-muted)">${w.tunnel}</span></td>
-      <td style="color:${c4c};font-family:var(--font-mono)">${(w.ch4 || 0).toFixed(2)}%</td>
-      <td style="color:${coc};font-family:var(--font-mono)">${w.co || 0}ppm</td>
+      <td style="color:${gasc};font-family:var(--font-mono)">${gasDisp}</td>
       <td style="color:${o2c};font-family:var(--font-mono)">${w.o2 || 20.9}%</td>
+      <td style="color:${presc};font-family:var(--font-mono)">${presDisp}</td>
       <td style="color:${hrc};font-family:var(--font-mono)">${w.heart_rate || '—'}bpm</td>
       <td><div class="risk-bar"><div class="risk-bar-bg"><div class="risk-bar-fill" style="width:${pct}%;background:${rc}"></div></div><span style="color:${rc};font-weight:700;font-family:var(--font-mono);min-width:28px">${w.risk}</span></div></td>
       <td><span class="status-tag ${w.status}">${workerStatusLabel(w)}</span></td>
@@ -427,8 +443,7 @@ function buildGasTrendChart(hours) {
       type: 'line',
       data: {
         labels, datasets: [
-          { label: 'CH₄ (%)', data: ch4, borderColor: '#ff6b35', backgroundColor: 'rgba(255,107,53,0.1)', tension: .4, pointRadius: 0, fill: true },
-          { label: 'CO (ppm)', data: co, borderColor: '#ffcc00', backgroundColor: 'rgba(255,204,0,0.08)', tension: .4, pointRadius: 0, fill: true },
+          { label: 'Flammable Gas (ADC×0.01)', data: ch4.map(v => +(v * 100).toFixed(0)), borderColor: '#ff6b35', backgroundColor: 'rgba(255,107,53,0.1)', tension: .4, pointRadius: 0, fill: true },
           { label: 'O₂ (%)', data: o2, borderColor: '#00d4ff', backgroundColor: 'rgba(0,212,255,0.07)', tension: .4, pointRadius: 0, fill: true },
         ]
       },
@@ -1033,43 +1048,80 @@ function showEmergencyBanner(alert) {
 function initGasPage() { updateGasCards(); }
 
 function updateGasCards() {
-  const peak = k => state.workers.reduce((a, w) => Math.max(a, w[k] || 0), 0);
+  // ── Flammable Gas (MQ2 Raw ADC from ESP32, field: gas_raw) ──────────────
+  // gas_raw: 12-bit ADC value (0-4095). When null, fall back to ch4*10000 estimate.
+  const peakGasRaw = state.workers.reduce((a, w) => {
+    const v = w.gas_raw != null ? w.gas_raw : (w.ch4 != null ? Math.round(w.ch4 * 10000) : 0);
+    return Math.max(a, v);
+  }, 0);
+  const isRealHW = state.workers.some(w => w.gas_raw != null);
+  const srcEl = document.getElementById('gas-flammable-source');
+  if (srcEl) srcEl.textContent = isRealHW ? 'Source: ESP32 gas_raw (live)' : 'Source: Estimated from CH₄ (dummy)';
+  setEl('gas-flammable-val', peakGasRaw);
+  const fb = document.getElementById('gas-flammable-bar');
+  if (fb) {
+    fb.style.width = Math.min(100, peakGasRaw / 4095 * 100) + '%';
+    fb.style.background = peakGasRaw >= 2000 ? 'var(--danger)' : peakGasRaw >= 1200 ? 'var(--warning)' : 'var(--safe)';
+  }
+  const fc = document.getElementById('gas-flammable');
+  if (fc) fc.className = 'gas-card ' + (peakGasRaw >= 2000 ? 'danger' : peakGasRaw >= 1200 ? 'warn' : '');
+
+  // ── Oxygen ──────────────────────────────────────────────────────────────
   const minO2 = state.workers.reduce((a, w) => Math.min(a, w.o2 || 21), 21);
-
-  const ch4 = peak('ch4'); setEl('gas-ch4-val', ch4.toFixed(2));
-  const cb = document.getElementById('gas-ch4-bar');
-  if (cb) { cb.style.width = Math.min(100, ch4 / 2 * 100) + '%'; cb.style.background = ch4 >= 1.0 ? 'var(--danger)' : ch4 >= 0.5 ? 'var(--warning)' : 'var(--safe)'; }
-  const cc = document.getElementById('gas-ch4');
-  if (cc) cc.className = 'gas-card ' + (ch4 >= 1.0 ? 'danger' : ch4 >= 0.5 ? 'warn' : '');
-
-  const co = peak('co'); setEl('gas-co-val', co.toFixed(0));
-  const cob = document.getElementById('gas-co-bar');
-  if (cob) { cob.style.width = Math.min(100, co / 100 * 100) + '%'; cob.style.background = co >= 50 ? 'var(--danger)' : co >= 25 ? 'var(--warning)' : 'var(--safe)'; }
-
   setEl('gas-o2-val', minO2.toFixed(1));
   const ob = document.getElementById('gas-o2-bar');
-  if (ob) { ob.style.width = (minO2 / 21 * 100).toFixed(0) + '%'; ob.style.background = minO2 <= 19.5 ? 'var(--danger)' : 'var(--accent)'; }
+  if (ob) { ob.style.width = (minO2 / 21 * 100).toFixed(0) + '%'; ob.style.background = minO2 <= 18 ? 'var(--danger)' : minO2 <= 19.5 ? 'var(--warning)' : 'var(--accent)'; }
+  const oc = document.getElementById('gas-o2');
+  if (oc) oc.className = 'gas-card ' + (minO2 <= 18 ? 'danger' : minO2 <= 19.5 ? 'warn' : '');
 
+  // ── Temperature ─────────────────────────────────────────────────────────
+  const peak = k => state.workers.reduce((a, w) => Math.max(a, w[k] || 0), 0);
   const tmp = peak('temp'); setEl('gas-temp-val', tmp.toFixed(0));
   const tb = document.getElementById('gas-temp-bar');
-  if (tb) { tb.style.width = Math.min(100, tmp / 45 * 100) + '%'; tb.style.background = tmp >= 35 ? 'var(--warning)' : 'var(--accent3)'; }
+  if (tb) { tb.style.width = Math.min(100, tmp / 45 * 100) + '%'; tb.style.background = tmp >= 40 ? 'var(--danger)' : tmp >= 35 ? 'var(--warning)' : 'var(--accent3)'; }
+
+  // ── Pressure (BMP180) ───────────────────────────────────────────────────
+  // Use the average of all workers that have a real pressure reading.
+  const presReadings = state.workers.filter(w => w.pressure != null).map(w => w.pressure);
+  const avgPressure = presReadings.length ? (presReadings.reduce((a, v) => a + v, 0) / presReadings.length) : null;
+  setEl('gas-pressure-val', avgPressure != null ? avgPressure.toFixed(1) : '--');
+  const pb = document.getElementById('gas-pressure-bar');
+  if (pb && avgPressure != null) {
+    // Map 850-1050 hPa range onto 0-100% bar
+    pb.style.width = Math.min(100, Math.max(0, (avgPressure - 850) / 200 * 100)) + '%';
+    pb.style.background = avgPressure < 900 ? 'var(--danger)' : 'var(--accent)';
+  }
+  const pCard = document.getElementById('gas-pressure');
+  if (pCard) pCard.className = 'gas-card ' + (avgPressure != null && avgPressure < 900 ? 'danger' : '');
+  const dropEl = document.getElementById('gas-pressure-drop');
+  if (dropEl && avgPressure != null) {
+    dropEl.style.color = avgPressure < 900 ? 'var(--danger)' : 'var(--text-muted)';
+    dropEl.textContent = avgPressure < 900
+      ? '⚠ LOW PRESSURE — Cave-in / Structural risk!'
+      : 'Sudden drop >20 hPa → structural alert';
+  }
 }
 
 function initGasCharts() {
   // Destroy old charts so they rebuild fresh with latest data
   if (state.charts.gasZone) { state.charts.gasZone.destroy(); state.charts.gasZone = null; }
   if (state.charts.ch4Miner) { state.charts.ch4Miner.destroy(); state.charts.ch4Miner = null; }
-  // Zone gas chart
+  // Zone gas chart — uses gas_raw (fallback to ch4*10000 estimate)
   const zCtx = document.getElementById('gasZoneChart')?.getContext('2d');
   if (zCtx && !state.charts.gasZone) {
     const zones = {};
-    state.workers.forEach(w => { if (!zones[w.zone]) zones[w.zone] = { ch4: 0, co: 0 }; zones[w.zone].ch4 = Math.max(zones[w.zone].ch4, w.ch4 || 0); zones[w.zone].co = Math.max(zones[w.zone].co, w.co || 0); });
+    state.workers.forEach(w => {
+      if (!zones[w.zone]) zones[w.zone] = { gasRaw: 0, o2min: 21 };
+      const val = w.gas_raw != null ? w.gas_raw : (w.ch4 != null ? Math.round(w.ch4 * 10000) : 0);
+      zones[w.zone].gasRaw = Math.max(zones[w.zone].gasRaw, val);
+      zones[w.zone].o2min = Math.min(zones[w.zone].o2min, w.o2 || 21);
+    });
     const zl = Object.keys(zones);
     state.charts.gasZone = new Chart(zCtx, {
       type: 'bar', data: {
         labels: zl, datasets: [
-          { label: 'Peak CH₄ (%)', data: zl.map(z => zones[z].ch4.toFixed(3)), backgroundColor: 'rgba(255,107,53,0.7)', borderRadius: 4 },
-          { label: 'Peak CO (÷100)', data: zl.map(z => (zones[z].co / 100).toFixed(2)), backgroundColor: 'rgba(255,204,0,0.6)', borderRadius: 4 },
+          { label: 'Peak Gas Raw (ADC)', data: zl.map(z => zones[z].gasRaw), backgroundColor: 'rgba(255,107,53,0.7)', borderRadius: 4 },
+          { label: 'Min O₂ (%×100)', data: zl.map(z => (zones[z].o2min * 100).toFixed(0)), backgroundColor: 'rgba(0,212,255,0.4)', borderRadius: 4 },
         ]
       }, options: {
         responsive: true, maintainAspectRatio: false,
@@ -1078,20 +1130,23 @@ function initGasCharts() {
       }
     });
   }
-  // Per-miner CH4
+  // Per-miner Flammable Gas chart
   const cCtx = document.getElementById('ch4MinerChart')?.getContext('2d');
   if (cCtx && !state.charts.ch4Miner) {
     state.charts.ch4Miner = new Chart(cCtx, {
       type: 'bar', indexAxis: 'y', data: {
         labels: state.workers.map(w => w.id.replace('MNR', '')),
         datasets: [{
-          label: 'CH₄ (%)', data: state.workers.map(w => w.ch4 || 0),
-          backgroundColor: state.workers.map(w => (w.ch4 || 0) >= 1.0 ? 'rgba(255,45,85,0.8)' : (w.ch4 || 0) >= 0.5 ? 'rgba(255,107,53,0.8)' : 'rgba(0,212,255,0.4)'), borderRadius: 3
+          label: 'Flammable Gas (ADC)', data: state.workers.map(w => w.gas_raw != null ? w.gas_raw : Math.round((w.ch4 || 0) * 10000)),
+          backgroundColor: state.workers.map(w => {
+            const v = w.gas_raw != null ? w.gas_raw : Math.round((w.ch4 || 0) * 10000);
+            return v >= 2000 ? 'rgba(255,45,85,0.8)' : v >= 1200 ? 'rgba(255,107,53,0.8)' : 'rgba(0,212,255,0.4)';
+          }), borderRadius: 3
         }]
       },
       options: {
         responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } },
-        scales: { x: { title: { display: true, text: 'CH₄ (%)' }, ticks: { color: '#3d5a72' }, grid: { color: 'rgba(255,255,255,0.03)' } }, y: { ticks: { color: '#3d5a72' } } }
+        scales: { x: { title: { display: true, text: 'Gas Raw (ADC 0-4095)', color: '#7a9cb5' }, ticks: { color: '#3d5a72' }, grid: { color: 'rgba(255,255,255,0.03)' } }, y: { ticks: { color: '#3d5a72' } } }
       }
     });
   }

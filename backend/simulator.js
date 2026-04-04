@@ -7,6 +7,10 @@
 
 const mqtt = require('mqtt');
 
+// NEW: Dynamic O2 calculation module (mirrors dummy-engine.js integration)
+// Replaces the static O2 random walk with a worker+gas based model.
+const { calculateOxygenLevel, getO2Status } = require('./o2Calculation');
+
 // ── Mine Worker Roster ────────────────────────────────────────
 const WORKERS = [ 
   { id: 'MNR-001', name: 'Rahul Sharma',    zone: 'Zone A', tunnel: 'T1', x: 170, y: 90,  depth: 30,  protocol: 'LoRaWAN' },
@@ -158,6 +162,9 @@ function startSimulator(mqttPort) {
 }
 
 function startPublishing(client) {
+  // Total active workers for the O2 respiration model
+  const activeWorkerCount = WORKERS.length;
+
   // Publish worker telemetry every 3 seconds
   setInterval(() => {
     maybeInjectEvent();
@@ -165,6 +172,15 @@ function startPublishing(client) {
     WORKERS.forEach(w => {
       const s = state[w.id];
       evolveGas(s);
+
+      // ── NEW INTEGRATION POINT ───────────────────────────────
+      // calculateOxygenLevel() produces a dynamic O2 value based on:
+      //   (1) total active workers → respiration consumption
+      //   (2) current MQ2/CH4 reading → gas displacement
+      // This REPLACES the static s.o2 random-walk value in the
+      // MQTT payload. Original: o2: +s.o2.toFixed(2)
+      const dynamicO2 = calculateOxygenLevel(activeWorkerCount, s.ch4);
+      const o2Status  = getO2Status(dynamicO2);
 
       const payload = {
         name: w.name,
@@ -175,7 +191,11 @@ function startPublishing(client) {
         depth: w.depth,
         ch4: +s.ch4.toFixed(3),
         co: +s.co.toFixed(1),
-        o2: +s.o2.toFixed(2),
+        // NEW: dynamic O2 replaces static random walk
+        // Original was: o2: +s.o2.toFixed(2)
+        o2: dynamicO2,
+        o2_label: o2Status.label,  // 'SAFE' | 'WARNING' | 'DANGER'
+        o2_color: o2Status.color,  // hex color for UI
         temp: +s.temp.toFixed(1),
         heart_rate: s.heart_rate,
         battery: +s.battery.toFixed(1),

@@ -174,10 +174,10 @@
           </div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-icon-wrap">💨</div>
+          <div class="kpi-icon-wrap">🔥</div>
           <div class="kpi-body">
-            <div class="kpi-value" id="kpi-ch4">1.2<span style="font-size:14px">%</span></div>
-            <div class="kpi-label">Peak CH₄</div>
+            <div class="kpi-value" id="kpi-ch4">—<span style="font-size:14px" id="kpi-gas-unit"> ADC</span></div>
+            <div class="kpi-label">Peak Flammable Gas</div>
             <div class="kpi-trend danger" id="kpi-ch4-zone">Zone C</div>
           </div>
         </div>
@@ -220,9 +220,9 @@
                   <th>ID</th>
                   <th>Name</th>
                   <th>Zone/Tunnel</th>
-                  <th>CH₄</th>
-                  <th>CO</th>
+                  <th>🔥 Flammable Gas</th>
                   <th>O₂</th>
+                  <th>Pressure</th>
                   <th>HR</th>
                   <th>Risk</th>
                   <th>Status</th>
@@ -338,25 +338,17 @@
     <!-- ═══════════ GAS MONITORING ═══════════ -->
     <section class="page" id="page-gas">
       <div class="gas-grid">
-        <div class="gas-card" id="gas-ch4">
-          <div class="gas-icon">💨</div>
-          <div class="gas-name">Methane (CH₄)</div>
-          <div class="gas-reading" id="gas-ch4-val">--</div>
-          <div class="gas-unit">% LEL</div>
+        <!-- Flammable Gas card — raw MQ2 ADC from ESP32 (replaces computed CH4/CO) -->
+        <div class="gas-card" id="gas-flammable">
+          <div class="gas-icon">🔥</div>
+          <div class="gas-name">Flammable Gas (MQ2 Raw)</div>
+          <div class="gas-reading" id="gas-flammable-val">--</div>
+          <div class="gas-unit">ADC (0-4095)</div>
           <div class="gas-bar-wrap">
-            <div class="gas-bar" id="gas-ch4-bar"></div>
+            <div class="gas-bar" id="gas-flammable-bar"></div>
           </div>
-          <div class="gas-limits">Warning: 0.5% · Critical: 1.0%</div>
-        </div>
-        <div class="gas-card" id="gas-co">
-          <div class="gas-icon">🟤</div>
-          <div class="gas-name">Carbon Monoxide (CO)</div>
-          <div class="gas-reading" id="gas-co-val">--</div>
-          <div class="gas-unit">ppm</div>
-          <div class="gas-bar-wrap">
-            <div class="gas-bar" id="gas-co-bar"></div>
-          </div>
-          <div class="gas-limits">Warning: 25 ppm · Critical: 50 ppm</div>
+          <div class="gas-limits">Warning: 1200 · Critical: 2000 · Explosive: >3000</div>
+          <div id="gas-flammable-source" style="font-size:10px;color:var(--text-muted);margin-top:4px">Source: ESP32 gas_raw</div>
         </div>
         <div class="gas-card" id="gas-o2">
           <div class="gas-icon">🔵</div>
@@ -366,7 +358,7 @@
           <div class="gas-bar-wrap">
             <div class="gas-bar o2" id="gas-o2-bar"></div>
           </div>
-          <div class="gas-limits">Normal: 20.9% · Low: &lt;19.5%</div>
+          <div class="gas-limits">Normal: 20.9% · Low: &lt;19.5% · Danger: &lt;18%</div>
         </div>
         <div class="gas-card" id="gas-temp">
           <div class="gas-icon">🌡</div>
@@ -378,17 +370,29 @@
           </div>
           <div class="gas-limits">Warning: 35°C · Critical: 40°C</div>
         </div>
+        <!-- Pressure card — BMP180 sensor from ESP32 -->
+        <div class="gas-card" id="gas-pressure">
+          <div class="gas-icon">🌀</div>
+          <div class="gas-name">Barometric Pressure (BMP180)</div>
+          <div class="gas-reading" id="gas-pressure-val">--</div>
+          <div class="gas-unit">hPa</div>
+          <div class="gas-bar-wrap">
+            <div class="gas-bar" id="gas-pressure-bar" style="background:var(--accent)"></div>
+          </div>
+          <div class="gas-limits">Normal: ~1013 hPa · Low: &lt;900 hPa (cave-in risk)</div>
+          <div id="gas-pressure-drop" style="font-size:10px;color:var(--text-muted);margin-top:4px">Sudden drop &gt;20 hPa → structural alert</div>
+        </div>
       </div>
       <div class="dash-grid" style="margin-top:20px">
         <div class="dash-card wide">
           <div class="card-header">
-            <h3>📊 Gas Levels by Zone</h3>
+            <h3>📊 Flammable Gas (Raw ADC) by Zone</h3>
           </div>
           <div class="chart-wrap"><canvas id="gasZoneChart"></canvas></div>
         </div>
         <div class="dash-card">
           <div class="card-header">
-            <h3>💨 Per-Miner CH₄</h3>
+            <h3>🔥 Per-Miner Flammable Gas (Raw ADC)</h3>
           </div>
           <div class="chart-wrap"><canvas id="ch4MinerChart"></canvas></div>
         </div>

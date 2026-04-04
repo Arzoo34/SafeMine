@@ -16,6 +16,9 @@ const { startSimulator } = require('./simulator');
 const { startDummyEngine } = require('./dummy-engine');
 const { runFullOptimization, calcOptimizedRisk, dijkstraEvacRoute, optimizeVentilation, optimizeWorkerDistribution, predictFatigue } = require('./optimizer');
 const { sendSMS, triggerCall, notifyAdmin, getCallLog, getAdminConfig, ADMIN_PHONE } = require('./emergency-contact');
+// NEW: Dynamic O2 calculation based on worker count + gas level
+// See backend/o2Calculation.js for the full model and comparison to the old logic
+const { calculateOxygenLevel, getO2Status } = require('./o2Calculation');
 
 // Default to simplified dummy mode. To use MQTT-based flow, set `DUMMY_MODE=false`.
 const DUMMY_MODE = process.env.DUMMY_MODE !== 'false';
@@ -265,6 +268,20 @@ function handleHelmetUpdate(workerId, p) {
   const o2Raw = _safeNum(p.o2) ?? 20.9;        // %
   const tempRaw = _safeNum(p.temp) ?? 22;      // °C
 
+  // ── NEW INTEGRATION POINT (O2 dynamic calculation) ──────
+  // Count all currently tracked workers to feed respiration model.
+  // getO2Status() also returns a label ('SAFE'|'WARNING'|'DANGER')
+  // and a hex color for frontend rendering.
+  // NOTE: We only override o2Raw when the incoming value is the
+  // default fallback (20.9), meaning the sensor itself didn't
+  // supply a real reading. Real sensor values always take priority.
+  const _workerCount = db.prepare('SELECT COUNT(*) as cnt FROM workers').get()?.cnt ?? 0;
+  const _dynamicO2   = calculateOxygenLevel(_workerCount, ch4Raw);
+  const _o2Status    = getO2Status(_dynamicO2);
+  // Replace o2Raw with calculated value
+  // Original: const o2Raw = _safeNum(p.o2) ?? 20.9;
+  const o2Final = _safeNum(p.o2) !== null ? o2Raw : _dynamicO2;
+
   const heartRate = _safeNum(p.heart_rate) ?? 72;
   const battery = _safeNum(p.battery) ?? 100;
   const panic = _safeNum(p.panic) ?? 0;
@@ -285,7 +302,7 @@ function handleHelmetUpdate(workerId, p) {
 
   // Range clamp invalid readings so spurious safety alerts don't fire.
   // We still keep the raw streak counters for failure detection.
-  let ch4 = ch4Raw, co = coRaw, o2 = o2Raw, temp = tempRaw;
+  let ch4 = ch4Raw, co = coRaw, o2 = o2Final, temp = tempRaw;
   const clampFallback = (key, fallback) => {
     const n = _safeNum(existing[key]);
     return n === null ? fallback : n;
@@ -319,7 +336,8 @@ function handleHelmetUpdate(workerId, p) {
       title: `SENSOR_FAILURE: O2 sensor returned invalid value`,
       desc: `${workerId}: O2=${o2Raw}% outside expected range ${SENSOR_HEALTH.O2_MIN}..${SENSOR_HEALTH.O2_MAX}%`
     });
-    o2 = clampFallback('o2', 20.9);
+    // Fall back to dynamically calculated O2 rather than hardcoded 20.9
+    o2 = _dynamicO2;
   }
   if (tempRaw < SENSOR_HEALTH.TEMP_MIN || tempRaw > SENSOR_HEALTH.TEMP_MAX) {
     sensorFaultNow.push({
@@ -418,6 +436,11 @@ function handleHelmetUpdate(workerId, p) {
   const statusNormal = getStatus({ panic, fall, motion }, risk);
   const status = sensorStatus || statusNormal;
 
+  // gas_raw: raw MQ2 ADC value from ESP32 (0-4095). Null when using dummy engine.
+  const gasRaw = (_safeNum(p.gas_raw) !== null) ? _safeNum(p.gas_raw) : null;
+  // pressure: BMP180 reading in hPa. Null when sensor not available.
+  const pressureHpa = (_safeNum(p.pressure) !== null) ? _safeNum(p.pressure) : null;
+
   const worker = {
     id: workerId,
     name: p.name ?? workerId,
@@ -429,6 +452,8 @@ function handleHelmetUpdate(workerId, p) {
     ch4,
     co,
     o2,
+    o2_label: getO2Status(o2).label,
+    o2_color: getO2Status(o2).color,
     temp,
     heart_rate: heartRate,
     battery,
@@ -445,6 +470,9 @@ function handleHelmetUpdate(workerId, p) {
     helmet_status: 'online',
     wristband_status: existing.wristband_status ?? 'offline',
     wristband_battery: existing.wristband_battery ?? 100,
+    // New fields from real ESP32 hardware
+    gas_raw: gasRaw,
+    pressure: pressureHpa,
   };
 
   // Device health: helmet marked online
@@ -909,6 +937,21 @@ function checkSafetyThresholds(w) {
 }
 
 // ═══════════════════════════════════════════════════════════
+//  Real Hardware Worker Tracking
+// ═══════════════════════════════════════════════════════════
+// When a real ESP32 device POSTs to /api/telemetry, we stamp
+// its worker ID here. The dummy engine will skip that worker
+// as long as real packets keep arriving (within REAL_HW_TTL_MS).
+// If the device goes offline, dummy fills in after the TTL.
+const realHardwareWorkers = new Map(); // workerId → lastRealDataMs
+const REAL_HW_TTL_MS = 10000; // 10s without real data → back to dummy
+
+function isRealHardwareWorker(workerId) {
+  const last = realHardwareWorkers.get(workerId);
+  return last !== undefined && (Date.now() - last) < REAL_HW_TTL_MS;
+}
+
+// ═══════════════════════════════════════════════════════════
 //  REST API Routes
 // ═══════════════════════════════════════════════════════════
 
@@ -937,6 +980,12 @@ app.post('/api/telemetry', (req, res) => {
     const workerId = d.device_id || d.id || d.worker_id ||
       ('HW-' + (req.ip || 'unknown').replace(/[^a-zA-Z0-9]/g, '').slice(-6));
 
+    // ── Mark this worker as a real hardware device ────────────
+    // This prevents the dummy engine from overwriting ESP32 data.
+    // Stamp is refreshed every time a real packet arrives.
+    realHardwareWorkers.set(workerId, Date.now());
+    console.log(`[RealHW] ✅ ESP32 packet from ${workerId} — dummy engine will skip this worker`);
+
     // ── Normalize all possible ESP32 field names ──────────────
     const packet = {
       name: d.name || d.worker_name || workerId,
@@ -950,6 +999,10 @@ app.post('/api/telemetry', (req, res) => {
       co: d.co ?? d.carbon_mono ?? d.gas_co ?? d.mq7 ?? 0,
       o2: d.o2 ?? d.oxygen ?? d.spo2 ?? 20.9,
       temp: d.temp ?? d.temperature ?? d.ambient ?? 22,
+      // Raw MQ2 ADC reading from ESP32 (0-4095) — used as Flammable Gas sensor
+      gas_raw: d.gas_raw ?? d.raw_gas ?? d.mq2_raw ?? null,
+      // BMP180 barometric pressure (hPa)
+      pressure: d.pressure ?? d.baro ?? d.bmp_pressure ?? null,
       // Health vitals
       heart_rate: d.heart_rate ?? d.hr ?? d.bpm ?? d.pulse ?? 72,
       // Safety flags
@@ -968,7 +1021,7 @@ app.post('/api/telemetry', (req, res) => {
     // ── Feed into the same helmet pipeline as MQTT ────────────
     handleHelmetUpdate(workerId, packet);
 
-    console.log(`[HTTP Telemetry] ✅ ${workerId} → CH4:${packet.ch4} CO:${packet.co} O2:${packet.o2} HR:${packet.heart_rate}`);
+    console.log(`[HTTP Telemetry] ✅ ${workerId} → GasRaw:${packet.gas_raw} O2:${packet.o2} Pressure:${packet.pressure} HR:${packet.heart_rate}`);
 
     res.json({
       ok: true,
@@ -1903,7 +1956,15 @@ db.ready.then(() => {
       startDummyEngine({
         intervalMs: 3000,
         anchorsIntervalMs: 15000,
-        onHelmet: (workerId, payload) => handleHelmetUpdate(workerId, payload),
+        onHelmet: (workerId, payload) => {
+          // Skip workers that are sending real ESP32 hardware data.
+          // isRealHardwareWorker() returns true if a real packet arrived
+          // within the last 10 seconds (REAL_HW_TTL_MS).
+          if (isRealHardwareWorker(workerId)) {
+            return; // Real device is active — do NOT overwrite with dummy data
+          }
+          handleHelmetUpdate(workerId, payload);
+        },
         onWristband: (workerId, payload) => handleWristbandUpdate(workerId, payload),
         onAnchor: (anchorId, payload) => handleAnchorUpdate(anchorId, payload),
       });
