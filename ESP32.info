@@ -4,12 +4,9 @@
 #include <Wire.h>
 #include <MPU6050.h>
 #include <Adafruit_BMP085.h>
-
-// ---------------- WIFI ----------------
 const char* ssid = "GRAPHETHON 03";
 const char* password = "12345678";
 
-// ---------------- BACKEND ----------------
 // POST JSON to SafeMine. On the server set HARDWARE_TELEMETRY_WORKER=MNR-001 in backend/.env
 // so the dummy simulator does not overwrite this worker every 3s (DUMMY_MODE=true).
 const char* serverName = "http://192.168.50.88/api/telemetry";
